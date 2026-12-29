@@ -72,13 +72,23 @@ export class EdgeDock {
   private state: EdgeDockState = initialState();
   private anim: AnimState | null = null;
   private currentOpacity = 1;
+  private leaveDuringReveal = false;
 
   constructor(private readonly deps: EdgeDockDeps) {}
 
   dispatch(event: EdgeDockEvent): void {
+    // The reducer deliberately finishes a reveal before hiding again. The
+    // watcher only emits one leave per crossing, so replay it if still outside.
+    if (this.state.kind === 'REVEALING' && event.type === 'MOUSE_LEAVE') {
+      this.leaveDuringReveal = true;
+    }
+    if (event.type === 'MOUSE_ENTER') this.leaveDuringReveal = false;
+    const replayLeave = event.type === 'ANIM_DONE' && this.leaveDuringReveal;
     const { nextState, effects } = reduce(this.state, event, this.deps.config());
     this.state = nextState;
+    if (nextState.kind !== 'REVEALING') this.leaveDuringReveal = false;
     for (const fx of effects) this.runEffect(fx);
+    if (replayLeave) this.dispatch({ type: 'MOUSE_LEAVE' });
   }
 
   getState(): EdgeDockState {
@@ -121,13 +131,10 @@ export class EdgeDock {
     this.cancelAnim();
   }
 
-  /**
-   * 从 HIDDEN_LEFT / HIDDEN_RIGHT 状态强制回到 DOCKED_* 可见态。
-   * 其它状态 no-op。用于第二实例激活第一实例时的"双击即可见"。
-   */
+  /** A second launch should also interrupt a hide already in progress. */
   forceRevealIfHidden(): void {
     const k = this.state.kind;
-    if (k === 'HIDDEN_LEFT' || k === 'HIDDEN_RIGHT') {
+    if (k === 'HIDDEN_LEFT' || k === 'HIDDEN_RIGHT' || k === 'HIDING' || k === 'REVEALING') {
       this.dispatch({ type: 'MOUSE_ENTER' });
     }
   }

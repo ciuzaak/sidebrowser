@@ -800,7 +800,6 @@ function MobileUaField({
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
-            commit();
             e.currentTarget.blur();
           } else if (e.key === 'Escape') {
             e.preventDefault();

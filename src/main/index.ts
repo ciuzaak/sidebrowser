@@ -228,6 +228,7 @@ function createBoundsBackend(): WindowBoundsBackend {
 
 interface WindowSession extends ManagedWindowTarget {
   readonly wcId: number;
+  snapshotTabs(): PersistedTabs | null;
   readonly watcher: CursorWatcher;
   readonly dim: DimController;
   readonly edgeDock: EdgeDock;
@@ -271,18 +272,20 @@ app.whenReady().then(() => {
 
   // 1. App-global stores & services.
   const settingsStore = new SettingsStore(createElectronBackend(), { writeDebounceMs: 300 });
+  // Windows can temporarily report an empty monitor list even though the
+  // primary display still has a usable work area (e.g. on an inactive desktop).
+  const getDisplays = (): Electron.Display[] => {
+    const displays = screen.getAllDisplays();
+    return displays.length ? displays : [screen.getPrimaryDisplay()];
+  };
   const boundsPersister = new WindowBoundsPersister(
     createBoundsBackend(),
-    screen,
+    { getAllDisplays: getDisplays, getPrimaryDisplay: () => screen.getPrimaryDisplay() },
     (cb, ms) => setTimeout(cb, ms),
     (h) => { clearTimeout(h); },
   );
   const historyStore = new HistoryStore(createElectronHistoryBackend());
-  const historyRecorder = new HistoryRecorder(historyStore);
-  const tabStore = createTabStore() as ReturnType<typeof createTabStore> & {
-    get(key: 'workspace'): unknown;
-    set(key: 'workspace', value: PersistedWorkspace): void;
-  };
+  const tabStore = createTabStore();
 
   // Multi-window registry keyed by chrome BrowserWindow webContents.id.
   const sessions = new Map<number, WindowSession>();
@@ -315,11 +318,11 @@ app.whenReady().then(() => {
   let workspaceTimer: ReturnType<typeof setTimeout> | null = null;
   let workspaceFirstPendingAt: number | null = null;
 
-  const serializeWorkspace = (excludeWcId?: number): PersistedWorkspace | null => {
+  const serializeWorkspace = (): PersistedWorkspace | null => {
     const windows: PersistedWindowState[] = [];
     for (const s of sessions.values()) {
-      if (s.wcId === excludeWcId || s.window.isDestroyed()) continue;
-      const tabs = s.viewManager.serializeForPersistence();
+      if (s.window.isDestroyed()) continue;
+      const tabs = s.snapshotTabs();
       if (!tabs) continue;
       windows.push({
         bounds: s.edgeDock.getVisibleBounds(),
@@ -329,18 +332,17 @@ app.whenReady().then(() => {
     return windows.length > 0 ? { windows } : null;
   };
 
-  const commitWorkspace = (excludeWcId?: number): void => {
+  const commitWorkspace = (): void => {
     if (workspaceTimer !== null) {
       clearTimeout(workspaceTimer);
       workspaceTimer = null;
     }
     workspaceFirstPendingAt = null;
-    const ws = serializeWorkspace(excludeWcId);
-    if (!ws) return;
     try {
-      tabStore.set('workspace', ws);
-      // Mirror primary window into legacy keys for backward compatibility.
-      tabStore.set('tabs', ws.windows[0]!.tabs);
+      const ws = serializeWorkspace();
+      if (!ws) return;
+      // Write the workspace and its legacy mirror in one file update.
+      tabStore.set({ workspace: ws, tabs: ws.windows[0]!.tabs });
       boundsPersister.markDirty(ws.windows[0]!.bounds);
     } catch (err) {
       console.error('[sidebrowser] workspace persist failed:', err);
@@ -348,6 +350,7 @@ app.whenReady().then(() => {
   };
 
   const scheduleWorkspaceSave = (): void => {
+    if (isQuitting) return;
     const now = Date.now();
     workspaceFirstPendingAt ??= now;
     if (workspaceTimer !== null) clearTimeout(workspaceTimer);
@@ -375,19 +378,18 @@ app.whenReady().then(() => {
   const downloads: DownloadsManager = new DownloadsManager({
     getDirectory: () => process.env['SIDEBROWSER_E2E_DOWNLOADS_DIR'] ?? app.getPath('downloads'),
     onChanged: () => broadcastToAll(IpcChannels.downloadsChanged, downloads.list()),
-    openPath: (p) => shell.openPath(p),
-    openPdf: async (p, sourceWcId) => {
-      let target: WindowSession | null = null;
-      if (sourceWcId != null) {
-        for (const s of sessions.values()) {
-          if (s.viewManager.getTabIdForWebContents(sourceWcId) !== null) {
-            target = s;
-            break;
-          }
-        }
+    onStarted: (sourceId) => {
+      const owner = sourceId == null ? null : Array.from(sessions.values()).find(
+        (s) => s.viewManager.getTabIdForWebContents(sourceId) !== null,
+      );
+      const target = owner ?? getFocusedSession();
+      if (target && !target.window.isDestroyed()) {
+        target.window.webContents.send(IpcChannels.downloadsStarted, {});
       }
-      target ??= getFocusedSession();
-      if (target) await target.pdfFiles.openPath(p);
+    },
+    openPath: (p) => shell.openPath(p),
+    openPdf: async (p, chromeId) => {
+      await sessions.get(chromeId)?.pdfFiles.openPath(p);
     },
     showItemInFolder: (p) => { shell.showItemInFolder(p); },
   });
@@ -415,7 +417,7 @@ app.whenReady().then(() => {
     if (opts?.bounds) {
       initialBounds = recoverWindowBounds(
         opts.bounds,
-        screen.getAllDisplays(),
+        getDisplays(),
         screen.getPrimaryDisplay().workArea,
       );
     } else if (sessions.size === 0) {
@@ -459,7 +461,7 @@ app.whenReady().then(() => {
           muteWhenHidden: s.browsing.muteWhenHidden,
         };
       },
-      historyRecorder,
+      new HistoryRecorder(historyStore),
     );
 
     // Reset TabDrawer top inset on chrome reload/crash.
@@ -533,9 +535,12 @@ app.whenReady().then(() => {
       );
     }, DISCARD_CHECK_MS);
 
-    // Defer tab seeding until chrome renderer is mounted.
+    // A save triggered by another window can race this renderer's first load.
+    // Keep the original tabs in the workspace until seeding completes.
+    let pendingTabs = opts?.persistedTabs ?? null;
     win.webContents.once('did-finish-load', () => {
-      seedTabs(viewManager, opts?.persistedTabs ?? null, opts?.initialUrl);
+      seedTabs(viewManager, pendingTabs, opts?.initialUrl);
+      pendingTabs = null;
     });
 
     // Per-window Dim + EdgeDock + CursorWatcher (supports dual-monitor shared-edge fade).
@@ -611,7 +616,7 @@ app.whenReady().then(() => {
         type: 'WINDOW_MOVED',
         bounds: win.getBounds(),
         workArea: getWorkArea(),
-        displayBounds: screen.getAllDisplays().map((d) => d.bounds),
+        displayBounds: getDisplays().map((d) => d.bounds),
       });
     };
 
@@ -637,11 +642,13 @@ app.whenReady().then(() => {
     });
     watcher.onEnter(() => edgeDock.dispatch({ type: 'MOUSE_ENTER' }));
 
-    viewManager.onSnapshot(() => {
-      if (!dim.isActive) return;
+    const syncDim = (): void => {
+      if (!edgeDock.getState().dimmed) return;
       const wc = viewManager.getActiveWebContents();
-      if (wc) void dim.retarget(wc, settingsStore.get().dim);
-    });
+      if (wc) void dim.apply(wc, settingsStore.get().dim);
+      else void dim.clear();
+    };
+    viewManager.onSnapshot(syncDim);
 
     const onMoveOrResize = (): void => {
       emitWindowMoved();
@@ -665,7 +672,7 @@ app.whenReady().then(() => {
       const b = win.getBounds();
       const center = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
       const nearest = screen.getDisplayNearestPoint(center);
-      const insideAny = screen.getAllDisplays().some((d) =>
+      const insideAny = getDisplays().some((d) =>
         center.x >= d.workArea.x && center.x < d.workArea.x + d.workArea.width
         && center.y >= d.workArea.y && center.y < d.workArea.y + d.workArea.height,
       );
@@ -720,6 +727,7 @@ app.whenReady().then(() => {
 
     const managedSession: WindowSession = {
       wcId,
+      snapshotTabs: () => pendingTabs ?? viewManager.serializeForPersistence(),
       window: win,
       viewManager,
       watcher,
@@ -737,12 +745,17 @@ app.whenReady().then(() => {
         if (win.isDestroyed()) return;
         viewManager.refreshAudio();
         if (flags.mobileUaChanged) viewManager.refreshMobileUserAgent();
-        if (dim.isActive) void dim.restyle(settings.dim);
+        syncDim();
         watcher.setDelayMs(settings.mouseLeave.delayMs);
         if (flags.presetChanged) {
           const b = win.getBounds();
           if (b.width !== settings.window.width || b.height !== settings.window.height) {
-            win.setBounds({ ...b, width: settings.window.width, height: settings.window.height });
+            const state = edgeDock.getState();
+            const anchorRight = state.kind === 'DOCKED_RIGHT' ||
+              (state.kind !== 'DOCKED_NONE' && state.mode === 'fade' &&
+                (state.kind === 'HIDDEN_RIGHT' || ('side' in state && state.side === 'right')));
+            const { width, height } = settings.window;
+            win.setBounds({ x: anchorRight ? b.x + b.width - width : b.x, y: b.y, width, height });
           }
         }
         if (flags.edgeDockConfigChanged) {
@@ -847,25 +860,19 @@ app.whenReady().then(() => {
   nativeTheme.on('updated', onNativeThemeUpdated);
 
   // 8. Settings live-apply fan-out across all windows.
-  let lastPreset = settingsStore.get().window.preset;
-  let lastAlwaysOnTop = settingsStore.get().window.alwaysOnTop;
-  let lastEdgeDockEnabled = settingsStore.get().edgeDock.enabled;
-  let lastHideAtSharedEdge = settingsStore.get().edgeDock.hideAtSharedEdge;
-  let lastMobileUa = settingsStore.get().browsing.mobileUserAgent;
+  let lastSettings = settingsStore.get();
   settingsStore.onChanged((settings) => {
     pdfToolbarThemes.refresh();
-    const presetChanged = settings.window.preset !== lastPreset;
-    const alwaysOnTopChanged = settings.window.alwaysOnTop !== lastAlwaysOnTop;
+    const presetChanged = settings.window.preset !== lastSettings.window.preset;
+    const alwaysOnTopChanged = settings.window.alwaysOnTop !== lastSettings.window.alwaysOnTop;
     const edgeDockConfigChanged =
-      settings.edgeDock.enabled !== lastEdgeDockEnabled ||
-      settings.edgeDock.hideAtSharedEdge !== lastHideAtSharedEdge;
-    const mobileUaChanged = settings.browsing.mobileUserAgent !== lastMobileUa;
-
-    lastPreset = settings.window.preset;
-    lastAlwaysOnTop = settings.window.alwaysOnTop;
-    lastEdgeDockEnabled = settings.edgeDock.enabled;
-    lastHideAtSharedEdge = settings.edgeDock.hideAtSharedEdge;
-    lastMobileUa = settings.browsing.mobileUserAgent;
+      presetChanged ||
+      settings.window.edgeThresholdPx !== lastSettings.window.edgeThresholdPx ||
+      settings.edgeDock.triggerStripPx !== lastSettings.edgeDock.triggerStripPx ||
+      settings.edgeDock.enabled !== lastSettings.edgeDock.enabled ||
+      settings.edgeDock.hideAtSharedEdge !== lastSettings.edgeDock.hideAtSharedEdge;
+    const mobileUaChanged = settings.browsing.mobileUserAgent !== lastSettings.browsing.mobileUserAgent;
+    lastSettings = settings;
 
     for (const s of sessions.values()) {
       s.applySettingsChange(settings, {
@@ -918,8 +925,8 @@ app.whenReady().then(() => {
       updateSettings: (p: SettingsPatch): Settings => settingsStore.update(p),
       getActiveViewBounds: () => primary().viewManager.getActiveBoundsForTest(),
       flushWindowBounds: () => {
-        boundsPersister.flush();
         commitWorkspace();
+        boundsPersister.flush();
       },
       requestWindowClose: () => primary().window.close(),
       getIsWindowVisible: () => !primary().window.isDestroyed() && primary().window.isVisible(),

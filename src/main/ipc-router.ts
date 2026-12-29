@@ -165,7 +165,7 @@ export function registerIpcRouter(
 
   // M16: downloads (app-wide shared session).
   handle(IpcChannels.downloadsList, () => downloads.list());
-  on(IpcChannels.downloadsOpen, (_target, payload) => downloads.open(payload.id));
+  on(IpcChannels.downloadsOpen, (target, payload) => downloads.open(payload.id, target.window.webContents.id));
   on(IpcChannels.downloadsShowInFolder, (_target, payload) => downloads.showInFolder(payload.id));
   on(IpcChannels.downloadsCancel, (_target, payload) => downloads.cancel(payload.id));
   on(IpcChannels.downloadsClear, () => downloads.clear());

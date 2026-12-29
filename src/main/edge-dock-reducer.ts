@@ -157,9 +157,19 @@ export function reduce(
     if (state.kind === 'DOCKED_NONE') return { nextState: state, effects: [] };
     const mode = modeOf(state);
     const shouldRelease = !cfg.enabled || (mode === 'fade' && !cfg.hideAtSharedEdge);
-    if (!shouldRelease) return { nextState: state, effects: [] };
     const side = state.kind === 'HIDING' || state.kind === 'REVEALING'
       ? state.side : sideFromKind(state.kind);
+    if (!shouldRelease) {
+      // A preset change in a different window can shrink a hidden window
+      // past its trigger strip. Replace stale slide targets immediately.
+      if (mode === 'slide' && state.kind !== 'DOCKED_LEFT' && state.kind !== 'DOCKED_RIGHT') {
+        const fx = state.kind === 'REVEALING'
+          ? revealEffect(side, state.workArea, cfg, mode, 0)
+          : hideEffect(side, state.workArea, { ...cfg, animationMs: 0 }, mode);
+        return { nextState: state, effects: [fx] };
+      }
+      return { nextState: state, effects: [] };
+    }
     const effects: EdgeDockEffect[] = [
       { type: 'ANIM_CANCEL' },
       { type: 'CLEAR_DIM' },

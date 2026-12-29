@@ -123,6 +123,7 @@ export const IpcChannels = {
   downloadsList: 'downloads:list',
   /** M→R event (M16). Full downloads list after any change (throttled). */
   downloadsChanged: 'downloads:changed',
+  downloadsStarted: 'downloads:started',
   /** R→M send (M16). Download item actions. */
   downloadsOpen: 'downloads:open',
   downloadsShowInFolder: 'downloads:show-in-folder',
@@ -355,6 +356,10 @@ export interface IpcContract {
   };
   [IpcChannels.downloadsChanged]: {
     request: DownloadInfo[];
+    response: void;
+  };
+  [IpcChannels.downloadsStarted]: {
+    request: Record<string, never>;
     response: void;
   };
   [IpcChannels.downloadsOpen]: {

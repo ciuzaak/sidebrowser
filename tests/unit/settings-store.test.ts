@@ -49,6 +49,19 @@ function createFakeBackend(initial?: Settings): FakeBackend {
 }
 
 describe('SettingsStore', () => {
+  it('recovers malformed disk fields without losing other preferences', () => {
+    const persisted = freshDefaults();
+    persisted.dim.blurPx = 14;
+    Object.assign(persisted.search, { engines: null, activeId: 'missing' });
+    Object.assign(persisted.browsing, { mobileUserAgent: {}, muteWhenHidden: 'no' });
+    Object.assign(persisted.window, { width: -1, height: 0 });
+    const settings = new SettingsStore(createFakeBackend(persisted)).get();
+    expect(settings.search).toEqual(DEFAULTS.search);
+    expect(settings.browsing).toEqual(DEFAULTS.browsing);
+    expect(settings.window).toEqual(DEFAULTS.window);
+    expect(settings.dim.blurPx).toBe(14);
+  });
+
   it('falls back to DEFAULTS when the backend is empty', () => {
     const backend = createFakeBackend();
     const store = new SettingsStore(backend);

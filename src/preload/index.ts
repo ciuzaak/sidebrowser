@@ -49,6 +49,11 @@ const api = {
 
   // Downloads (M16)
   downloadsList: (): Promise<DownloadInfo[]> => ipcRenderer.invoke(IpcChannels.downloadsList, {}),
+  onDownloadStarted: (listener: () => void): (() => void) => {
+    const handler = (): void => listener();
+    ipcRenderer.on(IpcChannels.downloadsStarted, handler);
+    return () => ipcRenderer.off(IpcChannels.downloadsStarted, handler);
+  },
   onDownloadsChanged: (listener: (list: DownloadInfo[]) => void): (() => void) => {
     const handler = (_e: IpcRendererEvent, list: DownloadInfo[]): void => listener(list);
     ipcRenderer.on(IpcChannels.downloadsChanged, handler);

@@ -92,7 +92,7 @@ function clampWindow(
   const out: Partial<WindowSettings> = {};
 
   if (partial.preset !== undefined) {
-    const rawPreset = String(partial.preset);
+    const rawPreset: string = typeof partial.preset === 'string' ? partial.preset : '';
     if (rawPreset === 'custom') {
       console.info('[settings] migrating custom preset → iphone14pro');
     }
@@ -110,8 +110,8 @@ function clampWindow(
   if (edgeThreshold !== undefined) {
     out.edgeThresholdPx = edgeThreshold;
   }
-  if (partial.alwaysOnTop !== undefined) {
-    out.alwaysOnTop = Boolean(partial.alwaysOnTop);
+  if (typeof partial.alwaysOnTop === 'boolean') {
+    out.alwaysOnTop = partial.alwaysOnTop;
   }
 
   return out;
@@ -159,7 +159,7 @@ function clampEdgeDock(
   partial: Partial<EdgeDockSettings>,
 ): Partial<EdgeDockSettings> {
   const out: Partial<EdgeDockSettings> = {};
-  if (partial.enabled !== undefined) out.enabled = Boolean(partial.enabled);
+  if (typeof partial.enabled === 'boolean') out.enabled = partial.enabled;
   const animationMs = finiteClamp(partial.animationMs, 0, 1000);
   if (animationMs !== undefined) {
     // Spec doesn't fix an upper bound; 1000ms is a protective cap (plan §Task 2).
@@ -169,8 +169,8 @@ function clampEdgeDock(
   if (triggerStripPx !== undefined) {
     out.triggerStripPx = triggerStripPx;
   }
-  if (partial.hideAtSharedEdge !== undefined) {
-    out.hideAtSharedEdge = Boolean(partial.hideAtSharedEdge);
+  if (typeof partial.hideAtSharedEdge === 'boolean') {
+    out.hideAtSharedEdge = partial.hideAtSharedEdge;
   }
   const sharedEdgeDwellMs = finiteClamp(partial.sharedEdgeDwellMs, 0, 1000);
   if (sharedEdgeDwellMs !== undefined) {
@@ -183,8 +183,8 @@ function clampLifecycle(
   partial: Partial<LifecycleSettings>,
 ): Partial<LifecycleSettings> {
   const out: Partial<LifecycleSettings> = {};
-  if (partial.restoreTabsOnLaunch !== undefined) {
-    out.restoreTabsOnLaunch = Boolean(partial.restoreTabsOnLaunch);
+  if (typeof partial.restoreTabsOnLaunch === 'boolean') {
+    out.restoreTabsOnLaunch = partial.restoreTabsOnLaunch;
   }
   if (typeof partial.discardAfterMin === 'number' && Number.isFinite(partial.discardAfterMin)) {
     // Snap to the nearest allowed option (0 / 15 / 30 / 60).
@@ -204,16 +204,17 @@ function clampBrowsing(
   partial: Partial<BrowsingSettings>,
 ): Partial<BrowsingSettings> {
   const out: Partial<BrowsingSettings> = {};
-  if (partial.defaultIsMobile !== undefined) {
+  if (typeof partial.defaultIsMobile === 'boolean') {
     out.defaultIsMobile = partial.defaultIsMobile;
   }
-  if (partial.muteWhenHidden !== undefined) {
+  if (typeof partial.muteWhenHidden === 'boolean') {
     out.muteWhenHidden = partial.muteWhenHidden;
   }
   // Empty-string guard: drop the field so current is preserved.
   if (
-    partial.mobileUserAgent !== undefined &&
-    partial.mobileUserAgent !== ''
+    typeof partial.mobileUserAgent === 'string' &&
+    partial.mobileUserAgent.trim() !== '' &&
+    !/[\r\n]/.test(partial.mobileUserAgent)
   ) {
     out.mobileUserAgent = partial.mobileUserAgent;
   }
@@ -253,7 +254,7 @@ function clampSearch(
   const out: Partial<SearchSettings> = {};
 
   // engines 字段处理
-  if (partial.engines !== undefined) {
+  if (Array.isArray(partial.engines)) {
     // 1. 过滤无效条目
     const valid = partial.engines.filter(
       (e) =>

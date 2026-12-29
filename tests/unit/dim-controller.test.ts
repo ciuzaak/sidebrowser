@@ -9,6 +9,31 @@ const mk = (): CssTarget => ({
 });
 
 describe('DimController', () => {
+  it('does not reapply a pending restyle after the mouse returns', async () => {
+    const dim = new DimController();
+    const target = mk();
+    await dim.apply(target, DEFAULTS.dim);
+    const restyle = dim.restyle({ ...DEFAULTS.dim, blurPx: 17 });
+    await dim.clear();
+    await restyle;
+    expect(target.insertCSS).toHaveBeenCalledTimes(1);
+    expect(dim.isActive).toBe(false);
+  });
+
+  it('follows the latest tab and style while CSS is still being inserted', async () => {
+    const dim = new DimController();
+    const a = mk();
+    const b = mk();
+    const pending = dim.apply(a, DEFAULTS.dim);
+    const switched = dim.retarget(b, DEFAULTS.dim);
+    await dim.restyle({ ...DEFAULTS.dim, blurPx: 17 });
+    await Promise.all([pending, switched]);
+    expect(a.removeInsertedCSS).toHaveBeenCalledOnce();
+    expect(b.removeInsertedCSS).toHaveBeenCalledOnce();
+    expect(b.insertCSS).toHaveBeenLastCalledWith(expect.stringContaining('blur(17px)'));
+    expect(dim.isActive).toBe(true);
+  });
+
   it('apply with effect=blur → insertCSS called once, state set (isActive true)', async () => {
     const controller = new DimController();
     const target = mk();

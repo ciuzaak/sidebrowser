@@ -16,9 +16,8 @@
  *    Vitest can import this module without an Electron context.
  *  - `fillMissingSections` runs once at construction to upgrade any persisted
  *    blob that predates a Settings section added in a newer version
- *    (e.g. an old config file that's missing `lifecycle`). It does not
- *    clamp — we trust the persisted state on load; `clampSettings` is the
- *    second line of defense for IPC-originated patches.
+ *    (e.g. an old config file that's missing `lifecycle`). Both persisted
+ *    settings and IPC patches pass through `clampSettings`.
  *  - `mergeSettingsPatch` is a 2-level merge (root + per-section). The v1
  *    Settings schema is exactly two levels deep (`Settings[section][field]`);
  *    we intentionally avoid a recursive deepmerge so section semantics stay
@@ -49,7 +48,7 @@ export interface SettingsBackend {
  * (e.g. `lifecycle` was added in M6) and, since M16, individual fields inside
  * an existing section (e.g. `browsing.muteWhenHidden`, or M14's
  * `window.alwaysOnTop`, which an older on-disk blob lacks). Present fields
- * pass through as-is; clamping stays `update`'s job via `clampSettings`.
+ * pass through as-is for subsequent validation.
  */
 function fillMissingSections(persisted: Partial<Settings>): Settings {
   return {
@@ -133,9 +132,9 @@ export class SettingsStore {
         persisted.window &&
         persisted.window.preset === normalized.window.preset &&
         typeof persisted.window.width === 'number' &&
-        Number.isFinite(persisted.window.width) &&
+        Number.isSafeInteger(persisted.window.width) && persisted.window.width > 0 &&
         typeof persisted.window.height === 'number' &&
-        Number.isFinite(persisted.window.height)
+        Number.isSafeInteger(persisted.window.height) && persisted.window.height > 0
       ) {
         normalized.window = {
           ...normalized.window,

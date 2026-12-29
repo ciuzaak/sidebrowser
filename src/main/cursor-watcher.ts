@@ -141,6 +141,12 @@ export class CursorWatcher {
         } else if (!this.enterTimer) {
           this.enterTimer = setTimeout(() => {
             this.enterTimer = null;
+            // A short sweep may have left the strip since the last poll.
+            const current = this.deps.getWindowBounds();
+            if (!current || !isCursorInside(this.deps.getCursorPoint(), current)) {
+              this.isInside = false;
+              return;
+            }
             this.fireEnter();
           }, enterDelayMs);
         }

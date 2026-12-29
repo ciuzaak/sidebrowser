@@ -67,6 +67,7 @@ export function NewTab(): ReactElement {
   };
 
   const openFromKeyboard = (ev: KeyboardEvent, url: string): void => {
+    if (ev.target !== ev.currentTarget) return;
     if (ev.key !== 'Enter' && ev.key !== ' ') return;
     ev.preventDefault();
     navigate(url);
@@ -202,7 +203,8 @@ export function NewTab(): ReactElement {
               <button
                 type="button"
                 aria-label="Remove from history"
-                onMouseDown={(ev) => remove(ev, e.url)}
+                onMouseDown={(ev) => ev.stopPropagation()}
+                onClick={(ev) => remove(ev, e.url)}
                 className="rounded-[var(--radius-sm)] p-1 text-[var(--fg-faint)] opacity-0 hover:bg-[var(--accent-tint)] hover:text-[var(--fg)] focus-visible:opacity-100 group-hover:opacity-100"
                 data-testid="newtab-remove"
               >

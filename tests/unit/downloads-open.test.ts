@@ -25,18 +25,30 @@ function setup(filename: string) {
 }
 
 describe('download opening', () => {
-  it('opens completed PDFs inside the app, including uppercase extensions', () => {
+  it('keeps a temporarily interrupted download until the terminal event', () => {
+    const { downloads, item } = setup('report.pdf');
+    item.emit('updated', {}, 'interrupted');
+    downloads.clear();
+    expect(downloads.list()).toHaveLength(1);
+    expect(downloads.busyWebContentsIds().has(1)).toBe(true);
+    item.emit('done', {}, 'interrupted');
+    expect(downloads.busyWebContentsIds().size).toBe(0);
+    downloads.clear();
+    expect(downloads.list()).toHaveLength(0);
+  });
+
+  it('opens PDFs in the requesting window even when another tab downloaded them', () => {
     const { downloads, item, deps, id } = setup('report.PDF');
     item.emit('done', {}, 'completed');
-    downloads.open(id);
-    expect(deps.openPdf).toHaveBeenCalledWith(join(process.cwd(), 'report.PDF'), 1);
+    downloads.open(id, 42);
+    expect(deps.openPdf).toHaveBeenCalledWith(join(process.cwd(), 'report.PDF'), 42);
     expect(deps.openPath).not.toHaveBeenCalled();
   });
 
   it('keeps ordinary files in the OS default application', () => {
     const { downloads, item, deps, id } = setup('report.txt');
     item.emit('done', {}, 'completed');
-    downloads.open(id);
+    downloads.open(id, 42);
     expect(deps.openPath).toHaveBeenCalledOnce();
     expect(deps.openPdf).not.toHaveBeenCalled();
   });
@@ -44,10 +56,10 @@ describe('download opening', () => {
   it('never opens unfinished, cancelled, blocked or executable downloads', () => {
     for (const filename of ['report.pdf', 'setup.exe', 'evil.scf']) {
       const { downloads, item, deps, id } = setup(filename);
-      downloads.open(id);
+      downloads.open(id, 42);
       item.emit('done', {}, filename === 'report.pdf' ? 'cancelled' : 'completed');
-      downloads.open(id);
-      downloads.open('unknown');
+      downloads.open(id, 42);
+      downloads.open('unknown', 42);
       expect(deps.openPath).not.toHaveBeenCalled();
       expect(deps.openPdf).not.toHaveBeenCalled();
     }

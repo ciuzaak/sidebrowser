@@ -24,9 +24,11 @@ export interface DownloadsManagerDeps {
   getDirectory: () => string;
   /** Fired (throttled) whenever the list or any progress changes. */
   onChanged: () => void;
+  /** Show the drawer only in the window that initiated a new download. */
+  onStarted?: (webContentsId: number | null) => void;
   /** Electron shell bits, injected for testability. */
   openPath: (path: string) => Promise<string>;
-  openPdf: (path: string, webContentsId?: number | null) => Promise<void>;
+  openPdf: (path: string, chromeId: number) => Promise<void>;
   showItemInFolder: (path: string) => void;
 }
 
@@ -60,6 +62,7 @@ export class DownloadsManager {
           },
         });
         this.notifyNow();
+        this.deps.onStarted?.(webContents?.id ?? null);
         return;
       }
       const dir = this.deps.getDirectory();
@@ -69,7 +72,7 @@ export class DownloadsManager {
         // setSavePath below will surface the failure as an interrupted download.
       }
       const reserved = new Set(
-        [...this.items.values()].filter((t) => t.info.state === 'progressing').map((t) => t.info.path),
+        [...this.items.values()].filter((t) => t.item !== null).map((t) => t.info.path),
       );
       const path = uniqueFilename(dir, item.getFilename(), (p) => reserved.has(p) || existsSync(p));
       item.setSavePath(path);
@@ -104,6 +107,7 @@ export class DownloadsManager {
         this.notifyNow();
       });
       this.notifyNow();
+      this.deps.onStarted?.(info.webContentsId);
     });
   }
 
@@ -113,10 +117,10 @@ export class DownloadsManager {
   }
 
   /** PDFs open in our reader; other finished, non-executable files use the OS. */
-  open(id: string): void {
+  open(id: string, chromeId: number): void {
     const t = this.items.get(id);
     if (t?.info.state !== 'completed' || t.info.executable) return;
-    if (extname(t.info.path).toLowerCase() === '.pdf') void this.deps.openPdf(t.info.path, t.info.webContentsId);
+    if (extname(t.info.path).toLowerCase() === '.pdf') void this.deps.openPdf(t.info.path, chromeId);
     else void this.deps.openPath(t.info.path);
   }
 
@@ -140,7 +144,7 @@ export class DownloadsManager {
   /** Remove finished entries (completed / cancelled / interrupted) from the list. */
   clear(): void {
     for (const [id, t] of this.items) {
-      if (t.info.state !== 'progressing') this.items.delete(id);
+      if (t.item === null) this.items.delete(id);
     }
     this.notifyNow();
   }
@@ -149,7 +153,7 @@ export class DownloadsManager {
   busyWebContentsIds(): Set<number> {
     const ids = new Set<number>();
     for (const t of this.items.values()) {
-      if (t.info.state === 'progressing' && t.info.webContentsId !== null) ids.add(t.info.webContentsId);
+      if (t.item !== null && t.info.webContentsId !== null) ids.add(t.info.webContentsId);
     }
     return ids;
   }

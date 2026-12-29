@@ -1269,7 +1269,9 @@ export class ViewManager {
     const onStart = (): void => this.updateTab(id, { isLoading: true, crashed: null });
     const onStop = (): void => this.updateTab(id, { isLoading: false, ...navState() });
     const onFrameLoad = (): void => {
-      const isPdf = wc.mainFrame.framesInSubtree.some((frame) => isPdfViewerFrame(frame.url));
+      // Only a top-level PDF owns the viewer directly. An iframe containing a
+      // PDF must not change the parent page's viewport, UA or find controls.
+      const isPdf = wc.mainFrame.frames.some((frame) => isPdfViewerFrame(frame.url));
       const managed = this.tabs.get(id);
       if (!managed) return;
       if (isPdf && managed.tab.isMobile) {

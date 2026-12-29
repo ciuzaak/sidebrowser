@@ -70,15 +70,8 @@ export function App(): ReactElement {
   const downloadsToggleRef = useRef<HTMLButtonElement | null>(null);
   const toggleDownloads = useCallback(() => setDownloadsOpen((v) => !v), []);
   const closeDownloads = useCallback(() => setDownloadsOpen(false), []);
-  // Open the drawer when a new download starts, so the user sees it landed.
-  const downloadCount = downloads.length;
-  const prevDownloadCount = useRef(downloadCount);
-  useEffect(() => {
-    if (downloadCount > prevDownloadCount.current) {
-      setDownloadsOpen(true);
-    }
-    prevDownloadCount.current = downloadCount;
-  }, [downloadCount]);
+  // The list is shared, but only the originating window should open its drawer.
+  useEffect(() => window.sidebrowser.onDownloadStarted(() => setDownloadsOpen(true)), []);
 
   // M17/M16: the top overlay stack (TabDrawer, FindBar, Downloads) reports
   // its height so main offsets — never resizes — the active page under it.
