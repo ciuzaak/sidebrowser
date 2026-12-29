@@ -125,9 +125,11 @@ test.describe('NewTab', () => {
         { url: 'https://b.com', title: 'B' },
       ]);
       await expect.poll(async () => (await window.getByTestId('newtab-item').count()), { timeout: 5_000 }).toBe(2);
-      // dispatchEvent bypasses opacity:0 — the button is in the DOM regardless of hover.
-      await window.getByTestId('newtab-remove').first().dispatchEvent('mousedown');
+      await window.getByTestId('newtab-remove').first().click();
       await expect(window.getByTestId('newtab-item')).toHaveCount(1);
+      await window.getByTestId('newtab-remove').press('Enter');
+      await expect(window.getByTestId('newtab-empty')).toBeVisible();
+      expect(await getActiveUrl(app)).toBe('about:blank');
     } finally {
       try { await app.close(); } catch { /* already closed */ }
       rmSync(userDataDir, { recursive: true, force: true });

@@ -64,6 +64,7 @@ test('mobile tab injects Sec-CH-UA-Mobile/Platform; desktop toggle clears them',
   try {
     const app = await electron.launch({
       args: [MAIN_PATH, `--user-data-dir=${userDataDir}`],
+      env: { ...process.env, SIDEBROWSER_E2E: '1' },
     });
     try {
       const page = await getChromeWindow(app);

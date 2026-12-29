@@ -375,5 +375,63 @@ describe('clampSettings — M16 fields', () => {
   it('passes browsing.muteWhenHidden through', () => {
     expect(clampSettings({ browsing: { muteWhenHidden: false } }, cur()).browsing).toEqual({ muteWhenHidden: false });
   });
+
+  it('ignores NaN and Infinity for numeric fields instead of poisoning state', () => {
+    expect(
+      clampSettings(
+        {
+          window: { edgeThresholdPx: Number.NaN },
+          mouseLeave: { delayMs: Number.POSITIVE_INFINITY },
+          dim: { blurPx: Number.NaN, darkBrightness: Number.NaN, lightBrightness: Number.NEGATIVE_INFINITY, transitionMs: Number.NaN },
+          edgeDock: { animationMs: Number.NaN, triggerStripPx: Number.NaN, sharedEdgeDwellMs: Number.NaN },
+        },
+        cur(),
+      ),
+    ).toEqual({
+      window: {},
+      mouseLeave: {},
+      dim: {},
+      edgeDock: {},
+    });
+  });
+
+  it('normalizes unknown preset strings and invalid dim.effect safely', () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const out = clampSettings({ window: { preset: 'galaxy-fold' as any }, dim: { effect: 'sepia' as any } }, cur());
+    expect(out.window).toEqual({ preset: 'iphone14pro', width: 393, height: 852 });
+    expect(out.dim).toEqual({});
+  });
+
+  it('drops custom search engines with non-http(s) URL templates', () => {
+    const out = clampSettings(
+      {
+        search: {
+          engines: [
+            ...BUILTIN_SEARCH_ENGINES,
+            { id: 'evil', name: 'Evil', urlTemplate: 'javascript:alert({query})', builtin: false },
+            { id: 'ok', name: 'OK', urlTemplate: 'https://example.com/?q={query}', builtin: false },
+          ],
+        },
+      },
+      cur(),
+    );
+    expect(out.search!.engines!.map((e) => e.id)).toEqual([...BUILTIN_SEARCH_ENGINES.map((e) => e.id), 'ok']);
+  });
+
+  it('clamps shared-edge settings and validates secondInstanceAction', () => {
+    const out = clampSettings(
+      {
+        edgeDock: { hideAtSharedEdge: false, sharedEdgeDwellMs: 5000 },
+        lifecycle: { secondInstanceAction: 'new-window' },
+      },
+      cur(),
+    );
+    expect(out.edgeDock).toEqual({ hideAtSharedEdge: false, sharedEdgeDwellMs: 1000 });
+    expect(out.lifecycle).toEqual({ secondInstanceAction: 'new-window' });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const bad = clampSettings({ lifecycle: { secondInstanceAction: 'bogus' as any } }, cur());
+    expect(bad.lifecycle).toEqual({ secondInstanceAction: 'focus' });
+  });
 });
 

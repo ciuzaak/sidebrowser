@@ -49,6 +49,19 @@ function createFakeBackend(initial?: Settings): FakeBackend {
 }
 
 describe('SettingsStore', () => {
+  it('recovers malformed disk fields without losing other preferences', () => {
+    const persisted = freshDefaults();
+    persisted.dim.blurPx = 14;
+    Object.assign(persisted.search, { engines: null, activeId: 'missing' });
+    Object.assign(persisted.browsing, { mobileUserAgent: {}, muteWhenHidden: 'no' });
+    Object.assign(persisted.window, { width: -1, height: 0 });
+    const settings = new SettingsStore(createFakeBackend(persisted)).get();
+    expect(settings.search).toEqual(DEFAULTS.search);
+    expect(settings.browsing).toEqual(DEFAULTS.browsing);
+    expect(settings.window).toEqual(DEFAULTS.window);
+    expect(settings.dim.blurPx).toBe(14);
+  });
+
   it('falls back to DEFAULTS when the backend is empty', () => {
     const backend = createFakeBackend();
     const store = new SettingsStore(backend);
@@ -261,6 +274,18 @@ describe('SettingsStore — M16', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('normalizes stale out-of-range persisted values on startup', () => {
+    const stale = freshDefaults();
+    stale.dim.lightBrightness = 2.5;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (stale.window as any).preset = 'custom';
+    const store = new SettingsStore(createFakeBackend(stale));
+    expect(store.get().dim.lightBrightness).toBe(1);
+    expect(store.get().window.preset).toBe('iphone14pro');
+    expect(store.get().window.width).toBe(393);
+    expect(store.get().window.height).toBe(852);
   });
 });
 

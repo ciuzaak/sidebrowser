@@ -343,4 +343,71 @@ describe('CursorWatcher', () => {
 
     watcher.stop();
   });
+
+  // ── Test 14: hover-dwell anti-misfire on shared monitor seam ─────────────
+  it('rechecks the strip at the dwell deadline between polls', () => {
+    let cursor = OUTSIDE;
+    const watcher = new CursorWatcher({
+      getCursorPoint: () => cursor,
+      getWindowBounds: () => BOUNDS,
+      getEnterDelayMs: () => 75,
+      settings: { delayMs: 0 },
+      pollMs: POLL,
+    });
+    const onEnter = vi.fn();
+    watcher.onEnter(onEnter);
+    watcher.start();
+    vi.advanceTimersByTime(60);
+    cursor = INSIDE;
+    vi.advanceTimersByTime(100);
+    cursor = OUTSIDE;
+    vi.advanceTimersByTime(15);
+    expect(onEnter).not.toHaveBeenCalled();
+    cursor = INSIDE;
+    vi.advanceTimersByTime(100);
+    expect(onEnter).toHaveBeenCalledOnce();
+    watcher.stop();
+  });
+
+  it('ignores quick cross-screen sweep when getEnterDelayMs > 0 and reveals on deliberate dwell', () => {
+    const state = {
+      cursor: { ...INSIDE },
+      enterDelayMs: 200,
+    };
+    const watcher = new CursorWatcher({
+      getCursorPoint: () => state.cursor,
+      getWindowBounds: () => ({ ...BOUNDS }),
+      getEnterDelayMs: () => state.enterDelayMs,
+      settings: { delayMs: DELAY },
+      pollMs: POLL,
+    });
+    const onLeave = vi.fn();
+    const onEnter = vi.fn();
+    watcher.onLeave(onLeave);
+    watcher.onEnter(onEnter);
+
+    watcher.start();
+    vi.advanceTimersByTime(POLL);
+
+    // Leave and emit leave.
+    state.cursor = { ...OUTSIDE };
+    vi.advanceTimersByTime(POLL + DELAY);
+    expect(onLeave).toHaveBeenCalledTimes(1);
+
+    // Quick sweep across the seam (inside for 1 poll, then outside before 200ms dwell).
+    state.cursor = { ...INSIDE };
+    vi.advanceTimersByTime(POLL);
+    state.cursor = { ...OUTSIDE };
+    vi.advanceTimersByTime(POLL + 300);
+    expect(onEnter).not.toHaveBeenCalled();
+
+    // Deliberate pause inside the seam strip for >= 200ms -> emits enter.
+    state.cursor = { ...INSIDE };
+    vi.advanceTimersByTime(POLL);
+    expect(onEnter).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(200);
+    expect(onEnter).toHaveBeenCalledTimes(1);
+
+    watcher.stop();
+  });
 });

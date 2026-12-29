@@ -8,8 +8,8 @@ import type {
 const api = {
   openPdf: (): Promise<void> => ipcRenderer.invoke(IpcChannels.pdfOpen, {}),
   // Tab management
-  createTab: (url?: string): Promise<Tab> =>
-    ipcRenderer.invoke(IpcChannels.tabCreate, { url }),
+  createTab: (url?: string, opts?: { activate?: boolean }): Promise<Tab> =>
+    ipcRenderer.invoke(IpcChannels.tabCreate, { url, ...(opts?.activate !== undefined ? { activate: opts.activate } : {}) }),
   closeTab: (id: string): Promise<void> =>
     ipcRenderer.invoke(IpcChannels.tabClose, { id }),
   activateTab: (id: string): Promise<void> =>
@@ -49,6 +49,11 @@ const api = {
 
   // Downloads (M16)
   downloadsList: (): Promise<DownloadInfo[]> => ipcRenderer.invoke(IpcChannels.downloadsList, {}),
+  onDownloadStarted: (listener: () => void): (() => void) => {
+    const handler = (): void => listener();
+    ipcRenderer.on(IpcChannels.downloadsStarted, handler);
+    return () => ipcRenderer.off(IpcChannels.downloadsStarted, handler);
+  },
   onDownloadsChanged: (listener: (list: DownloadInfo[]) => void): (() => void) => {
     const handler = (_e: IpcRendererEvent, list: DownloadInfo[]): void => listener(list);
     ipcRenderer.on(IpcChannels.downloadsChanged, handler);
@@ -91,6 +96,8 @@ const api = {
   closeWindow: (): void => {
     ipcRenderer.send(IpcChannels.windowClose, {});
   },
+  newWindow: (url?: string): Promise<void> =>
+    ipcRenderer.invoke(IpcChannels.windowNew, { ...(url !== undefined ? { url } : {}) }),
 
   /** Subscribe to single-tab updates. Returns an unsubscribe. */
   onTabUpdated: (listener: (tab: Tab) => void): (() => void) => {

@@ -71,6 +71,16 @@ const PRESETS: Record<WindowSettings['preset'], { width: number; height: number 
 const clamp = (n: number, lo: number, hi: number): number =>
   Math.min(hi, Math.max(lo, n));
 
+const finiteClamp = (n: unknown, lo: number, hi: number): number | undefined =>
+  typeof n === 'number' && Number.isFinite(n) ? clamp(n, lo, hi) : undefined;
+
+const VALID_DIM_EFFECTS: ReadonlySet<DimSettings['effect']> = new Set([
+  'dark',
+  'light',
+  'blur',
+  'none',
+]);
+
 // Per-section clampers. Each returns a `Partial<Section>` containing only
 // the fields actually written by `partial`. They never inspect `current`
 // except where rule 2 (preset coercion) requires reading defaults from
@@ -82,13 +92,13 @@ function clampWindow(
   const out: Partial<WindowSettings> = {};
 
   if (partial.preset !== undefined) {
-    // M9 migration: old configs may carry preset='custom'; coerce to default.
-    const isLegacyCustom = (partial.preset as string) === 'custom';
-    if (isLegacyCustom) {
+    const rawPreset: string = typeof partial.preset === 'string' ? partial.preset : '';
+    if (rawPreset === 'custom') {
       console.info('[settings] migrating custom preset → iphone14pro');
     }
-    const safePreset: WindowSettings['preset'] =
-      isLegacyCustom ? 'iphone14pro' : (partial.preset as WindowSettings['preset']);
+    const safePreset: WindowSettings['preset'] = Object.hasOwn(PRESETS, rawPreset)
+      ? (rawPreset as WindowSettings['preset'])
+      : 'iphone14pro';
     const dims = PRESETS[safePreset];
     out.preset = safePreset;
     out.width = dims.width;
@@ -96,11 +106,12 @@ function clampWindow(
   }
   // Width/height without preset → dropped (no longer a coerce trigger).
 
-  if (partial.edgeThresholdPx !== undefined) {
-    out.edgeThresholdPx = clamp(partial.edgeThresholdPx, 0, 50);
+  const edgeThreshold = finiteClamp(partial.edgeThresholdPx, 0, 50);
+  if (edgeThreshold !== undefined) {
+    out.edgeThresholdPx = edgeThreshold;
   }
-  if (partial.alwaysOnTop !== undefined) {
-    out.alwaysOnTop = Boolean(partial.alwaysOnTop);
+  if (typeof partial.alwaysOnTop === 'boolean') {
+    out.alwaysOnTop = partial.alwaysOnTop;
   }
 
   return out;
@@ -110,29 +121,36 @@ function clampMouseLeave(
   partial: Partial<MouseLeaveSettings>,
 ): Partial<MouseLeaveSettings> {
   const out: Partial<MouseLeaveSettings> = {};
-  if (partial.delayMs !== undefined) {
-    out.delayMs = clamp(partial.delayMs, 0, 2000);
+  const delayMs = finiteClamp(partial.delayMs, 0, 2000);
+  if (delayMs !== undefined) {
+    out.delayMs = delayMs;
   }
   return out;
 }
 
 function clampDim(partial: Partial<DimSettings>): Partial<DimSettings> {
   const out: Partial<DimSettings> = {};
-  if (partial.effect !== undefined) out.effect = partial.effect;
-  if (partial.blurPx !== undefined) {
-    out.blurPx = clamp(partial.blurPx, 0, 40);
+  if (partial.effect !== undefined && VALID_DIM_EFFECTS.has(partial.effect)) {
+    out.effect = partial.effect;
   }
-  if (partial.darkBrightness !== undefined) {
-    out.darkBrightness = clamp(partial.darkBrightness, 0, 1);
+  const blurPx = finiteClamp(partial.blurPx, 0, 40);
+  if (blurPx !== undefined) {
+    out.blurPx = blurPx;
   }
-  if (partial.lightBrightness !== undefined) {
+  const darkBrightness = finiteClamp(partial.darkBrightness, 0, 1);
+  if (darkBrightness !== undefined) {
+    out.darkBrightness = darkBrightness;
+  }
+  const lightBrightness = finiteClamp(partial.lightBrightness, 0, 1);
+  if (lightBrightness !== undefined) {
     // M13: range shifted from [1, 3] (filter brightness multiplier) to [0, 1]
     // (white-overlay opacity). Old values >1 → clamp to 1 (one-time visual
     // diff post-upgrade; user re-adjusts in seconds).
-    out.lightBrightness = clamp(partial.lightBrightness, 0, 1);
+    out.lightBrightness = lightBrightness;
   }
-  if (partial.transitionMs !== undefined) {
-    out.transitionMs = clamp(partial.transitionMs, 0, 1000);
+  const transitionMs = finiteClamp(partial.transitionMs, 0, 1000);
+  if (transitionMs !== undefined) {
+    out.transitionMs = transitionMs;
   }
   return out;
 }
@@ -141,13 +159,22 @@ function clampEdgeDock(
   partial: Partial<EdgeDockSettings>,
 ): Partial<EdgeDockSettings> {
   const out: Partial<EdgeDockSettings> = {};
-  if (partial.enabled !== undefined) out.enabled = partial.enabled;
-  if (partial.animationMs !== undefined) {
+  if (typeof partial.enabled === 'boolean') out.enabled = partial.enabled;
+  const animationMs = finiteClamp(partial.animationMs, 0, 1000);
+  if (animationMs !== undefined) {
     // Spec doesn't fix an upper bound; 1000ms is a protective cap (plan §Task 2).
-    out.animationMs = clamp(partial.animationMs, 0, 1000);
+    out.animationMs = animationMs;
   }
-  if (partial.triggerStripPx !== undefined) {
-    out.triggerStripPx = clamp(partial.triggerStripPx, 1, 10);
+  const triggerStripPx = finiteClamp(partial.triggerStripPx, 1, 10);
+  if (triggerStripPx !== undefined) {
+    out.triggerStripPx = triggerStripPx;
+  }
+  if (typeof partial.hideAtSharedEdge === 'boolean') {
+    out.hideAtSharedEdge = partial.hideAtSharedEdge;
+  }
+  const sharedEdgeDwellMs = finiteClamp(partial.sharedEdgeDwellMs, 0, 1000);
+  if (sharedEdgeDwellMs !== undefined) {
+    out.sharedEdgeDwellMs = sharedEdgeDwellMs;
   }
   return out;
 }
@@ -156,7 +183,7 @@ function clampLifecycle(
   partial: Partial<LifecycleSettings>,
 ): Partial<LifecycleSettings> {
   const out: Partial<LifecycleSettings> = {};
-  if (partial.restoreTabsOnLaunch !== undefined) {
+  if (typeof partial.restoreTabsOnLaunch === 'boolean') {
     out.restoreTabsOnLaunch = partial.restoreTabsOnLaunch;
   }
   if (typeof partial.discardAfterMin === 'number' && Number.isFinite(partial.discardAfterMin)) {
@@ -166,6 +193,10 @@ function clampLifecycle(
       Math.abs(opt - v) < Math.abs(best - v) ? opt : best,
     );
   }
+  if (partial.secondInstanceAction !== undefined) {
+    out.secondInstanceAction =
+      partial.secondInstanceAction === 'new-window' ? 'new-window' : 'focus';
+  }
   return out;
 }
 
@@ -173,16 +204,17 @@ function clampBrowsing(
   partial: Partial<BrowsingSettings>,
 ): Partial<BrowsingSettings> {
   const out: Partial<BrowsingSettings> = {};
-  if (partial.defaultIsMobile !== undefined) {
+  if (typeof partial.defaultIsMobile === 'boolean') {
     out.defaultIsMobile = partial.defaultIsMobile;
   }
-  if (partial.muteWhenHidden !== undefined) {
+  if (typeof partial.muteWhenHidden === 'boolean') {
     out.muteWhenHidden = partial.muteWhenHidden;
   }
   // Empty-string guard: drop the field so current is preserved.
   if (
-    partial.mobileUserAgent !== undefined &&
-    partial.mobileUserAgent !== ''
+    typeof partial.mobileUserAgent === 'string' &&
+    partial.mobileUserAgent.trim() !== '' &&
+    !/[\r\n]/.test(partial.mobileUserAgent)
   ) {
     out.mobileUserAgent = partial.mobileUserAgent;
   }
@@ -222,7 +254,7 @@ function clampSearch(
   const out: Partial<SearchSettings> = {};
 
   // engines 字段处理
-  if (partial.engines !== undefined) {
+  if (Array.isArray(partial.engines)) {
     // 1. 过滤无效条目
     const valid = partial.engines.filter(
       (e) =>
@@ -232,6 +264,7 @@ function clampSearch(
         typeof e.name === 'string' &&
         e.name.trim() !== '' &&
         typeof e.urlTemplate === 'string' &&
+        /^https?:\/\//i.test(e.urlTemplate.trim()) &&
         e.urlTemplate.includes('{query}'),
     );
 

@@ -51,8 +51,18 @@ export const DEFAULTS: Settings = {
     lightBrightness: 0.5,
     transitionMs: 150,
   },
-  edgeDock: { enabled: true, animationMs: 200, triggerStripPx: 3 },
-  lifecycle: { restoreTabsOnLaunch: true, discardAfterMin: 30 },
+  edgeDock: {
+    enabled: true,
+    animationMs: 200,
+    triggerStripPx: 3,
+    hideAtSharedEdge: true,
+    sharedEdgeDwellMs: 200,
+  },
+  lifecycle: {
+    restoreTabsOnLaunch: true,
+    discardAfterMin: 30,
+    secondInstanceAction: 'focus',
+  },
   browsing: { defaultIsMobile: true, mobileUserAgent: MOBILE_UA, muteWhenHidden: true },
   appearance: { theme: 'system', pdfToolbarTheme: 'system', pdfToolbarColor: '#3c3c3c' },
   search: {

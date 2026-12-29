@@ -16,8 +16,9 @@ describe('pillLabelFor', () => {
     expect(pillLabelFor('https://www.bilibili.com/video/x?y=1')).toBe('www.bilibili.com');
     expect(pillLabelFor('http://192.168.1.1:8080/a')).toBe('192.168.1.1:8080');
   });
-  it('falls back to the raw string when there is no host or URL is malformed', () => {
-    expect(pillLabelFor('file:///C:/x.html')).toBe('file:///C:/x.html');
+  it('shows decoded filename for file:// URLs and falls back to raw string when malformed', () => {
+    expect(pillLabelFor('file:///C:/x.html')).toBe('x.html');
+    expect(pillLabelFor('file:///C:/Users/me/%E6%8A%A5%E5%91%8A%20%231.pdf')).toBe('报告 #1.pdf');
     expect(pillLabelFor('not a url')).toBe('not a url');
   });
 });

@@ -1,21 +1,39 @@
-import { app, BrowserWindow, screen, nativeTheme, ipcMain, shell, clipboard, dialog } from 'electron';
-import type { Rectangle } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  screen,
+  nativeTheme,
+  session,
+  shell,
+  clipboard,
+  dialog,
+  type Rectangle,
+  type WebContents,
+  type WebFrameMain,
+} from 'electron';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { ViewManager } from './view-manager';
-import { registerIpcRouter } from './ipc-router';
+import { registerIpcRouter, type ManagedWindowTarget } from './ipc-router';
 import {
-  createPersistedTabSaver,
   createTabStore,
   loadPersistedTabs,
   type PersistedTabs,
 } from './tab-persistence';
+import {
+  computeNewWindowBounds,
+  recoverWindowBounds,
+  sanitizeWorkspace,
+  type PersistedWindowState,
+  type PersistedWorkspace,
+} from './workspace-persistence';
 import { CursorWatcher } from './cursor-watcher';
 import { DimController } from './dim-controller';
 import { EdgeDock } from './edge-dock';
 import { SettingsStore, createElectronBackend } from './settings-store';
 import {
   WindowBoundsPersister,
+  type Rect,
   type WindowBoundsBackend,
 } from './window-bounds';
 import { IpcChannels } from '@shared/ipc-contract';
@@ -25,8 +43,6 @@ import { HistoryRecorder } from './history-recorder';
 import { installApplicationMenu } from './keyboard-shortcuts';
 import { TabCycler } from './tab-cycler';
 import { isSafeExternalUrl } from './safe-external';
-// Imported up here so the E2E `simulateContextMenu` hook (registered later)
-// doesn't need a runtime require — keeps lint's no-import-type-annotation rule happy.
 import { buildContextMenuTemplate as buildContextMenuTemplateForTest } from './context-menu';
 import { handleSecondInstance } from './single-instance';
 import { installMobileHeaderRewriter } from './mobile-emulation';
@@ -37,6 +53,39 @@ import { PdfFiles } from './pdf-files';
 import { isCursorInside } from './cursor-state';
 import { PdfToolbarThemes } from './pdf-toolbar-theme';
 import { resolvePdfToolbarStyle } from '@shared/pdf-toolbar';
+
+const APP_TITLE = 'sidebrowser';
+const DISCARD_CHECK_MS = 60_000;
+const WORKSPACE_SAVE_DEBOUNCE_MS = 1000;
+const WORKSPACE_SAVE_MAX_WAIT_MS = 5000;
+
+const CHROME_CSP = [
+  "default-src 'self' file:",
+  "script-src 'self' file:",
+  "style-src 'self' file: 'unsafe-inline'",
+  "img-src 'self' file: data: https: http:",
+  "font-src 'self' file: data:",
+  "connect-src 'self'",
+].join('; ');
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+  // app.quit() is async; exit immediately so the rest of app setup doesn't run.
+  process.exit(0);
+}
+
+/**
+ * E2E quiet mode: under Playwright (SIDEBROWSER_E2E=1) windows are shown
+ * inactive (no focus steal), fully transparent, click-through and off the
+ * taskbar, so test runs don't disturb the developer's desktop.
+ * Set SIDEBROWSER_E2E_VISIBLE=1 to watch a run.
+ */
+const E2E_QUIET =
+  process.env['SIDEBROWSER_E2E'] === '1' && process.env['SIDEBROWSER_E2E_VISIBLE'] !== '1';
+if (E2E_QUIET) {
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+}
 
 function createPdfFiles(
   window: BrowserWindow,
@@ -75,29 +124,7 @@ function createPdfFiles(
   });
 }
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-  // app.quit() is async; exit immediately so the rest of app setup (createWindow, etc.) doesn't run.
-  process.exit(0);
-}
-
-/**
- * E2E quiet mode: under Playwright (SIDEBROWSER_E2E=1) the window is shown
- * inactive (no focus steal), fully transparent, click-through and off the
- * taskbar, so test runs don't disturb the developer's desktop. Rendering is
- * unchanged — CDP input and capturePage don't depend on OS visibility.
- * Native occlusion tracking is disabled so pages never flip to
- * visibilityState=hidden just because other windows cover the invisible one.
- * Set SIDEBROWSER_E2E_VISIBLE=1 to watch a run.
- */
-const E2E_QUIET =
-  process.env['SIDEBROWSER_E2E'] === '1' && process.env['SIDEBROWSER_E2E_VISIBLE'] !== '1';
-if (E2E_QUIET) {
-  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
-}
-
-function createWindow(
+function createBrowserWindow(
   initialBounds: Rectangle,
   initialAlwaysOnTop: boolean,
 ): BrowserWindow {
@@ -106,13 +133,8 @@ function createWindow(
     y: initialBounds.y,
     width: initialBounds.width,
     height: initialBounds.height,
-    title: 'sidebrowser',
+    title: APP_TITLE,
     alwaysOnTop: initialAlwaysOnTop,
-    // M17: frameless (`titleBarStyle: 'hidden'`; the thick frame keeps edge
-    // resize). Window controls are self-drawn in the renderer
-    // (WindowControls.tsx) instead of the Windows-native titleBarOverlay, which
-    // reserved 138 px of the 393 px chrome row. `maximizable: false` stops a
-    // double-click on the drag region from maximizing a side panel.
     titleBarStyle: 'hidden',
     maximizable: false,
     show: !E2E_QUIET,
@@ -123,16 +145,9 @@ function createWindow(
       nodeIntegration: false,
     },
   });
-  // 'screen-saver' level keeps us above the Windows taskbar (and most "always
-  // on top" docks). relativeLevel=1 is macOS-only; harmless on Windows.
   if (initialAlwaysOnTop) {
     win.setAlwaysOnTop(true, 'screen-saver', 1);
   }
-  // M14: autoHideMenuBar leaves the menu hidden by default but Alt restores it
-  // (so M8/M14 §15 accelerator hints stay reachable). M13's setMenuBarVisibility(false)
-  // permanently locked the menu out of Alt-toggle and was paired with the now-gone
-  // standard title bar's "empty bar row" symptom — titleBarStyle: 'hidden' removes
-  // that symptom on its own, so we no longer need the visibility lock.
   win.setAutoHideMenuBar(true);
 
   if (E2E_QUIET) {
@@ -153,15 +168,6 @@ function createWindow(
   return win;
 }
 
-/**
- * M14: effective always-on-top = user setting OR edge-dock currently active.
- * Edge-dock-active means the window is docked to or hiding/revealing at an
- * edge — in those states the trigger strip must stay on top so the user can
- * mouse it back into view, regardless of the user's alwaysOnTop preference.
- *
- * Called on settings change, edge-dock broadcast, and win.focus to combat
- * other always-on-top apps that may steal Windows' HWND_TOPMOST z-order.
- */
 function applyEffectiveAlwaysOnTop(
   win: BrowserWindow,
   userSetting: boolean,
@@ -171,17 +177,16 @@ function applyEffectiveAlwaysOnTop(
   const effective = userSetting || edgeDockActive;
   win.setAlwaysOnTop(effective, 'screen-saver', 1);
   if (effective) {
-    // Re-assert z-order in case a peer dock app raced to topmost.
     win.moveTop();
   }
 }
 
-function seedTabs(viewManager: ViewManager, persisted: PersistedTabs | null): void {
+function seedTabs(
+  viewManager: ViewManager,
+  persisted: PersistedTabs | null,
+  initialUrl?: string,
+): void {
   if (persisted) {
-    // M16 lazy restore: create every tab as an unloaded placeholder in stored
-    // order (title / favicon / back-forward history from the file), then
-    // activate the stored active tab — only its page is created now; the
-    // others restore on first activation.
     for (const pt of persisted.tabs) {
       viewManager.createTab(pt.url, {
         id: pt.id,
@@ -195,140 +200,201 @@ function seedTabs(viewManager: ViewManager, persisted: PersistedTabs | null): vo
     }
     viewManager.activateTab(persisted.activeId);
   } else {
-    viewManager.createTab('about:blank');
+    viewManager.createTab(initialUrl ?? 'about:blank');
   }
 }
 
-/**
- * Window-bounds backend — second `electron-store` instance under the
- * `'window-bounds'` name. Chosen over multiplexing the settings store because:
- *  - Bounds write cadence (debounced per drag/resize) is orthogonal to
- *    settings writes (infrequent, user-driven).
- *  - File-level separation keeps a corrupt bounds blob from risking settings
- *    load on next launch (and vice versa).
- *  - Matches the lazy-require pattern in `createElectronBackend` so this
- *    module stays Node-only-importable in non-Electron contexts.
- */
+interface ElectronBoundsStoreInstance {
+  get(key: 'bounds'): Rect | undefined;
+  set(key: 'bounds', value: Rect): void;
+}
+
 function createBoundsBackend(): WindowBoundsBackend {
   const requireCjs = createRequire(import.meta.url);
   const StoreModule = requireCjs('electron-store') as
-    | { default: new (opts?: unknown) => ElectronStoreInstance }
-    | (new (opts?: unknown) => ElectronStoreInstance);
+    | { default: new (opts?: unknown) => ElectronBoundsStoreInstance }
+    | (new (opts?: unknown) => ElectronBoundsStoreInstance);
   const StoreCtor =
     typeof StoreModule === 'function' ? StoreModule : StoreModule.default;
   const store = new StoreCtor({
     name: 'window-bounds',
     defaults: {},
-  }) as ElectronStoreInstance;
+  }) as ElectronBoundsStoreInstance;
   return {
     get: () => store.get('bounds'),
     set: (v) => { store.set('bounds', v); },
   };
 }
 
-interface ElectronStoreInstance {
-  get(key: 'bounds'): { x: number; y: number; width: number; height: number } | undefined;
-  set(
-    key: 'bounds',
-    value: { x: number; y: number; width: number; height: number },
+interface WindowSession extends ManagedWindowTarget {
+  readonly wcId: number;
+  snapshotTabs(): PersistedTabs | null;
+  readonly watcher: CursorWatcher;
+  readonly dim: DimController;
+  readonly edgeDock: EdgeDock;
+  readonly cycler: TabCycler;
+  readonly pdfFiles: PdfFiles;
+  isPdfDialogOpen(): boolean;
+  isEdgeDockActive(): boolean;
+  emitWindowMoved(): void;
+  onDisplayChanged(): void;
+  applySettingsChange(
+    settings: Settings,
+    flags: {
+      presetChanged: boolean;
+      alwaysOnTopChanged: boolean;
+      edgeDockConfigChanged: boolean;
+      mobileUaChanged: boolean;
+    },
   ): void;
+  triggerCycleForTest(direction: 1 | -1): void;
+  endCycleForTest(): void;
 }
 
 app.whenReady().then(() => {
-  // 1. Settings store + window-bounds persister.
-  // M16: slider drags fire many updates; coalesce the synchronous file write.
+  // Production CSP for the chrome renderer (defaultSession is chrome-only;
+  // web tabs run in persist:sidebrowser). Skipped in Vite dev mode where HMR
+  // injects inline preamble scripts.
+  if (!process.env['ELECTRON_RENDERER_URL']) {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (details.url.startsWith('file://') && details.url.endsWith('/index.html')) {
+        callback({
+          responseHeaders: {
+            ...details.responseHeaders,
+            'Content-Security-Policy': [CHROME_CSP],
+          },
+        });
+        return;
+      }
+      callback({});
+    });
+  }
+
+  // 1. App-global stores & services.
   const settingsStore = new SettingsStore(createElectronBackend(), { writeDebounceMs: 300 });
+  // Windows can temporarily report an empty monitor list even though the
+  // primary display still has a usable work area (e.g. on an inactive desktop).
+  const getDisplays = (): Electron.Display[] => {
+    const displays = screen.getAllDisplays();
+    return displays.length ? displays : [screen.getPrimaryDisplay()];
+  };
   const boundsPersister = new WindowBoundsPersister(
     createBoundsBackend(),
-    screen,
+    { getAllDisplays: getDisplays, getPrimaryDisplay: () => screen.getPrimaryDisplay() },
     (cb, ms) => setTimeout(cb, ms),
     (h) => { clearTimeout(h); },
   );
-  const initial = settingsStore.get().window;
-  const initialBounds = boundsPersister.loadOrDefault(initial.width, initial.height);
-
-  // 1b. History store + recorder (M12).
   const historyStore = new HistoryStore(createElectronHistoryBackend());
-  const historyRecorder = new HistoryRecorder(historyStore);
+  const tabStore = createTabStore();
 
-  // 2. Window + ViewManager + IPC router.
-  const win = createWindow(initialBounds, initial.alwaysOnTop);
-  // Latest "edge-dock is currently engaged" view, fed by the broadcast handler
-  // below. Combined with the user's alwaysOnTop setting in
-  // applyEffectiveAlwaysOnTop() — edge-dock force-overrides while docked so
-  // the trigger strip stays reachable.
-  let edgeDockActive = false;
-  // Re-assert topmost when our window gains focus so any peer dock app that
-  // raced to topmost loses the position (Windows' HWND_TOPMOST is FIFO among
-  // topmost windows).
-  win.on('focus', () => {
-    applyEffectiveAlwaysOnTop(win, settingsStore.get().window.alwaysOnTop, edgeDockActive);
-  });
-  const viewManager = new ViewManager(win, () => {
-    const s = settingsStore.get();
-    return {
-      defaultIsMobile: s.browsing.defaultIsMobile,
-      mobileUserAgent: s.browsing.mobileUserAgent,
-      muteWhenHidden: s.browsing.muteWhenHidden,
-    };
-  }, historyRecorder);
-  // M16: deny site permission requests except a harmless allowlist (no
-  // notification toasts, no silent geolocation / camera / mic). Before the
-  // first tab exists.
+  // Multi-window registry keyed by chrome BrowserWindow webContents.id.
+  const sessions = new Map<number, WindowSession>();
+  let lastFocusedWcId: number | null = null;
+  let isQuitting = false;
+
+  const getFocusedSession = (): WindowSession | null => {
+    const focusedWin = BrowserWindow.getFocusedWindow();
+    if (focusedWin && !focusedWin.isDestroyed()) {
+      const s = sessions.get(focusedWin.webContents.id);
+      if (s) return s;
+    }
+    if (lastFocusedWcId !== null) {
+      const s = sessions.get(lastFocusedWcId);
+      if (s && !s.window.isDestroyed()) return s;
+    }
+    for (const s of sessions.values()) {
+      if (!s.window.isDestroyed()) return s;
+    }
+    return null;
+  };
+
+  const broadcastToAll = (channel: string, payload: unknown): void => {
+    for (const s of sessions.values()) {
+      if (!s.window.isDestroyed()) s.window.webContents.send(channel, payload);
+    }
+  };
+
+  // Coalesced multi-window workspace saver (writes both `workspace` and legacy `tabs` + primary bounds).
+  let workspaceTimer: ReturnType<typeof setTimeout> | null = null;
+  let workspaceFirstPendingAt: number | null = null;
+
+  const serializeWorkspace = (): PersistedWorkspace | null => {
+    const windows: PersistedWindowState[] = [];
+    for (const s of sessions.values()) {
+      if (s.window.isDestroyed()) continue;
+      const tabs = s.snapshotTabs();
+      if (!tabs) continue;
+      windows.push({
+        bounds: s.edgeDock.getVisibleBounds(),
+        tabs,
+      });
+    }
+    return windows.length > 0 ? { windows } : null;
+  };
+
+  const commitWorkspace = (): void => {
+    if (workspaceTimer !== null) {
+      clearTimeout(workspaceTimer);
+      workspaceTimer = null;
+    }
+    workspaceFirstPendingAt = null;
+    try {
+      const ws = serializeWorkspace();
+      if (!ws) return;
+      // Write the workspace and its legacy mirror in one file update.
+      tabStore.set({ workspace: ws, tabs: ws.windows[0]!.tabs });
+      boundsPersister.markDirty(ws.windows[0]!.bounds);
+    } catch (err) {
+      console.error('[sidebrowser] workspace persist failed:', err);
+    }
+  };
+
+  const scheduleWorkspaceSave = (): void => {
+    if (isQuitting) return;
+    const now = Date.now();
+    workspaceFirstPendingAt ??= now;
+    if (workspaceTimer !== null) clearTimeout(workspaceTimer);
+    const wait = Math.max(
+      0,
+      Math.min(WORKSPACE_SAVE_DEBOUNCE_MS, workspaceFirstPendingAt + WORKSPACE_SAVE_MAX_WAIT_MS - now),
+    );
+    workspaceTimer = setTimeout(() => commitWorkspace(), wait);
+  };
+
+  // 2. Shared persistent session policies & services.
   installPermissionPolicy(getPersistentSession());
-  // M10: Sec-CH-UA-* 头改写。挂在 persistent session 上，按 viewManager 的 per-tab
-  // isMobile 状态决定改不改。必须在 ViewManager 之后、第一个 createTab 之前——
-  // seedTabs 在 did-finish-load 才跑，这里安全。
-  installMobileHeaderRewriter(getPersistentSession(), (wcId) =>
-    viewManager.getMobileEmulationState(wcId),
-  );
-  // M16: downloads go straight to the Downloads folder (overridable in E2E).
+  installMobileHeaderRewriter(getPersistentSession(), (wcId) => {
+    for (const s of sessions.values()) {
+      const state = s.viewManager.getMobileEmulationState(wcId);
+      if (state) return state;
+    }
+    return null;
+  });
+
   const pdfToolbarThemes = new PdfToolbarThemes(() =>
     resolvePdfToolbarStyle(settingsStore.get().appearance, nativeTheme.shouldUseDarkColors),
   );
-  viewManager.onTabAttach((wc) => pdfToolbarThemes.attach(wc));
-  let pdfDialogCount = 0;
-  let onPdfDialogStateChange = (open: boolean): void => { pdfDialogCount += open ? 1 : -1; };
-  const pdfFiles = createPdfFiles(win, viewManager, (open) => onPdfDialogStateChange(open));
+
   const downloads: DownloadsManager = new DownloadsManager({
     getDirectory: () => process.env['SIDEBROWSER_E2E_DOWNLOADS_DIR'] ?? app.getPath('downloads'),
-    onChanged: () => {
-      if (!win.isDestroyed()) win.webContents.send(IpcChannels.downloadsChanged, downloads.list());
+    onChanged: () => broadcastToAll(IpcChannels.downloadsChanged, downloads.list()),
+    onStarted: (sourceId) => {
+      const owner = sourceId == null ? null : Array.from(sessions.values()).find(
+        (s) => s.viewManager.getTabIdForWebContents(sourceId) !== null,
+      );
+      const target = owner ?? getFocusedSession();
+      if (target && !target.window.isDestroyed()) {
+        target.window.webContents.send(IpcChannels.downloadsStarted, {});
+      }
     },
     openPath: (p) => shell.openPath(p),
-    openPdf: (p) => pdfFiles.openPath(p),
+    openPdf: async (p, chromeId) => {
+      await sessions.get(chromeId)?.pdfFiles.openPath(p);
+    },
     showItemInFolder: (p) => { shell.showItemInFolder(p); },
   });
   downloads.install(getPersistentSession());
-  registerIpcRouter(win, viewManager, settingsStore, historyStore, downloads, () => pdfFiles.pickAndOpen());
 
-  // 2b. Hidden Application Menu — spec §15 keyboard shortcuts. Installed once
-  // globally per-process (Menu.setApplicationMenu is app-wide, not per-window),
-  // so the macOS `activate` reactivation path below intentionally doesn't
-  // re-install. Direct-action handlers delegate to ViewManager active-tab
-  // helpers; renderer-bound actions (focus address bar, toggle drawers) are
-  // fanned out via the `chrome:shortcut` broadcast.
-  installApplicationMenu({
-    onOpenPdf: () => { void pdfFiles.pickAndOpen(); },
-    onNewTab: () => { viewManager.createTab('about:blank'); },
-    onCloseActiveTab: () => { viewManager.closeActiveTab(); },
-    onReloadActive: () => { viewManager.reloadActive(); },
-    onGoBack: () => { viewManager.goBackActive(); },
-    onGoForward: () => { viewManager.goForwardActive(); },
-    onToggleDevTools: () => { viewManager.toggleDevToolsActive(); },
-    onResetZoom: () => { viewManager.resetActiveZoom(); },
-    onZoomIn: () => { viewManager.zoomActive('in'); },
-    onZoomOut: () => { viewManager.zoomActive('out'); },
-    onReopenClosedTab: () => { viewManager.reopenClosedTab(); },
-    emitToRenderer: (action) => {
-      if (!win.isDestroyed()) win.webContents.send(IpcChannels.chromeShortcut, { action });
-    },
-  });
-
-  // 2c. M13 web context-menu deps. The deps reference viewManager + settingsStore
-  // via closures so search-engine selection / tab creation always sees current
-  // state. ViewManager adds the per-event fields (nav state, edit / image /
-  // zoom actions) for the clicked tab.
   const buildSearchUrlForSelection = (text: string): string => {
     const s = settingsStore.get().search;
     const tpl =
@@ -336,382 +402,551 @@ app.whenReady().then(() => {
       'https://www.google.com/search?q={query}';
     return tpl.replace('{query}', encodeURIComponent(text));
   };
-  // M13 hotfix (codex review): shell.openExternal hands the URL to the OS's
-  // protocol handler. Don't forward `javascript:`, `file:`, custom-scheme,
-  // or malformed URLs from page-controlled context-menu params. http/https
-  // only — guard implemented in src/main/safe-external.ts (pure, tested).
   const openExternalSafe = (url: string): void => {
     if (isSafeExternalUrl(url)) void shell.openExternal(url);
   };
-  viewManager.setContextMenuDeps({
-    openInSystemBrowser: openExternalSafe,
-    openInNewTab: (url) => { viewManager.createTab(url); },
-    copyToClipboard: (text) => { clipboard.writeText(text); },
-    searchSelection: (text) => { viewManager.createTab(buildSearchUrlForSelection(text)); },
-    viewSource: (url) => { viewManager.createTab(`view-source:${url}`); },
-    navigateActive: (a) => {
-      if (a === 'back') viewManager.goBackActive();
-      else if (a === 'forward') viewManager.goForwardActive();
-      else viewManager.reloadActive();
-    },
-    get activeSearchEngineName(): string {
-      const s = settingsStore.get().search;
-      return s.engines.find((e) => e.id === s.activeId)?.name ?? 'Google';
-    },
-  });
 
-  // 2d. M13 TabCycler — replaces the old CmdOrCtrl+Tab "toggle drawer" accelerator.
-  // Attaches before-input-event on the host renderer + every tab so whichever
-  // wc has focus drives the cycle. Ctrl release is NOT auto-detected (Electron
-  // unreliable on Windows); drawer dismisses via closeDrawer in the renderer
-  // (outside-click / tab selection) or win.blur below.
-  //
-  // After each activation we re-focus chrome's wc. Two reasons:
-  //   1) Without this, the newly-active tab's WebContentsView captures keyboard
-  //      focus. Subsequent Ctrl+Tab keystrokes get dispatched to that tab's wc;
-  //      on about:blank pages (no focusable element) Chromium may not deliver
-  //      before-input-event at all, so the cycler stops responding ("stuck after
-  //      one press").
-  //   2) The same focus capture would also fire `wc.on('focus')` below → the
-  //      tabFocused IPC → renderer's closeDrawer → cycle:end → drawer closes
-  //      mid-cycle. Keeping focus on chrome avoids this feedback loop.
-  const refocusChrome = (): void => {
-    if (!win.isDestroyed()) win.webContents.focus();
-  };
-  const cycler = new TabCycler({
-    activateNext: () => { viewManager.activateRelativeTab(+1); refocusChrome(); },
-    activatePrev: () => { viewManager.activateRelativeTab(-1); refocusChrome(); },
-    broadcastCycleState: (active) => {
-      if (!win.isDestroyed()) win.webContents.send(IpcChannels.cycleState, { active });
-    },
-  });
-  cycler.attach(win.webContents);
-  viewManager.onTabAttach((wc) => {
-    cycler.attach(wc);
-    // M13 hotfix: when any tab wc gets focus (typically from a click on the
-    // page area), broadcast so the renderer can close any open chrome drawer.
-    // Replaces the suppression trick that used to hide the page while a
-    // drawer was open.
-    wc.on('focus', () => {
-      if (!win.isDestroyed()) win.webContents.send(IpcChannels.tabFocused, {});
+  // 3. Per-window factory (single-process multi-window core).
+  const openWindow = (opts?: {
+    bounds?: Rect;
+    persistedTabs?: PersistedTabs | null;
+    initialUrl?: string;
+  }): WindowSession => {
+    const currentSettings = settingsStore.get();
+    let initialBounds: Rect;
+    if (opts?.bounds) {
+      initialBounds = recoverWindowBounds(
+        opts.bounds,
+        getDisplays(),
+        screen.getPrimaryDisplay().workArea,
+      );
+    } else if (sessions.size === 0) {
+      initialBounds = boundsPersister.loadOrDefault(
+        currentSettings.window.width,
+        currentSettings.window.height,
+      );
+    } else {
+      const anchor = getFocusedSession()?.edgeDock.getVisibleBounds() ?? null;
+      const wa = anchor
+        ? (() => {
+            try { return screen.getDisplayMatching(anchor).workArea; }
+            catch { return screen.getPrimaryDisplay().workArea; }
+          })()
+        : screen.getPrimaryDisplay().workArea;
+      initialBounds = computeNewWindowBounds(
+        anchor,
+        currentSettings.window.width,
+        currentSettings.window.height,
+        wa,
+      );
+    }
+
+    const win = createBrowserWindow(initialBounds, currentSettings.window.alwaysOnTop);
+    const wcId = win.webContents.id;
+    let edgeDockActive = false;
+    let pdfDialogCount = 0;
+
+    win.on('focus', () => {
+      lastFocusedWcId = wcId;
+      applyEffectiveAlwaysOnTop(win, settingsStore.get().window.alwaysOnTop, edgeDockActive);
     });
-    // M16: find-in-page results for the renderer's FindBar (active tab only).
-    wc.on('found-in-page', (_e, result) => {
-      if (win.isDestroyed() || wc !== viewManager.getActiveWebContents()) return;
-      win.webContents.send(IpcChannels.findResult, {
-        activeMatchOrdinal: result.activeMatchOrdinal,
-        matches: result.matches,
+
+    const viewManager = new ViewManager(
+      win,
+      () => {
+        const s = settingsStore.get();
+        return {
+          defaultIsMobile: s.browsing.defaultIsMobile,
+          mobileUserAgent: s.browsing.mobileUserAgent,
+          muteWhenHidden: s.browsing.muteWhenHidden,
+        };
+      },
+      new HistoryRecorder(historyStore),
+    );
+
+    // Reset TabDrawer top inset on chrome reload/crash.
+    win.webContents.on('did-start-loading', () => viewManager.setTopInset(0));
+
+    // Per-window tab broadcasts & workspace persistence triggers.
+    viewManager.onTabUpdated((tab) => {
+      if (!win.isDestroyed()) win.webContents.send(IpcChannels.tabUpdated, tab);
+      scheduleWorkspaceSave();
+    });
+    viewManager.onSnapshot((snapshot) => {
+      if (!win.isDestroyed()) win.webContents.send(IpcChannels.tabsSnapshot, snapshot);
+      scheduleWorkspaceSave();
+    });
+
+    viewManager.onTabAttach((wc) => pdfToolbarThemes.attach(wc));
+
+    let onPdfDialogStateChange = (open: boolean): void => { pdfDialogCount += open ? 1 : -1; };
+    const pdfFiles = createPdfFiles(win, viewManager, (open) => onPdfDialogStateChange(open));
+
+    viewManager.setContextMenuDeps({
+      openInSystemBrowser: openExternalSafe,
+      openInNewTab: (url) => { viewManager.createTab(url); },
+      copyToClipboard: (text) => { clipboard.writeText(text); },
+      searchSelection: (text) => { viewManager.createTab(buildSearchUrlForSelection(text)); },
+      viewSource: (url) => { viewManager.createTab(`view-source:${url}`); },
+      navigateActive: (a) => {
+        if (a === 'back') viewManager.goBackActive();
+        else if (a === 'forward') viewManager.goForwardActive();
+        else viewManager.reloadActive();
+      },
+      get activeSearchEngineName(): string {
+        const s = settingsStore.get().search;
+        return s.engines.find((e) => e.id === s.activeId)?.name ?? 'Google';
+      },
+    });
+
+    // Per-window Ctrl+Tab cycler.
+    const refocusChrome = (): void => {
+      if (!win.isDestroyed()) win.webContents.focus();
+    };
+    const cycler = new TabCycler({
+      activateNext: () => { viewManager.activateRelativeTab(+1); refocusChrome(); },
+      activatePrev: () => { viewManager.activateRelativeTab(-1); refocusChrome(); },
+      broadcastCycleState: (active) => {
+        if (!win.isDestroyed()) win.webContents.send(IpcChannels.cycleState, { active });
+      },
+    });
+    cycler.attach(win.webContents);
+    viewManager.onTabAttach((wc) => {
+      cycler.attach(wc);
+      wc.on('focus', () => {
+        if (!win.isDestroyed()) win.webContents.send(IpcChannels.tabFocused, {});
+      });
+      wc.on('found-in-page', (_e, result) => {
+        if (win.isDestroyed() || wc !== viewManager.getActiveWebContents()) return;
+        win.webContents.send(IpcChannels.findResult, {
+          activeMatchOrdinal: result.activeMatchOrdinal,
+          matches: result.matches,
+        });
       });
     });
-  });
-  win.on('blur', () => cycler.end());
-  // M13: renderer-driven cycle end. The renderer's closeDrawer (outside-
-  // click, tab selection) sends this IPC so a Ctrl+Tab-opened drawer
-  // dismisses the same way as a mouse-opened one. There is no automatic
-  // Ctrl-release detection — Electron's standalone modifier keyUp via
-  // before-input-event is unreliable on Windows. Mouse dismiss is the only
-  // exit path beyond win.blur above.
-  ipcMain.on(IpcChannels.cycleEnd, () => cycler.end());
-  win.once('closed', () => {
-    ipcMain.removeAllListeners(IpcChannels.cycleEnd);
-  });
-  // Expose for E2E test hooks (registered later in the SIDEBROWSER_E2E block).
-  // CDP-dispatched keyboard events from Playwright bypass Electron's
-  // before-input-event, so direct-trigger is the only way to exercise cycle
-  // behavior in E2E.
-  const e2eCyclerTrigger = (direction: 1 | -1): void => {
-    viewManager.activateRelativeTab(direction);
-    if (!win.isDestroyed()) win.webContents.send(IpcChannels.cycleState, { active: true });
-  };
-  const e2eCyclerEnd = (): void => {
-    if (!win.isDestroyed()) win.webContents.send(IpcChannels.cycleState, { active: false });
-  };
+    win.on('blur', () => cycler.end());
 
-  // 3. Tab persistence — save on any snapshot change or per-tab URL update.
-  const store = createTabStore();
-  const saver = createPersistedTabSaver(store);
-  // M16: the producer runs only when the debounced write happens.
-  const produceTabs = (): PersistedTabs | null => viewManager.serializeForPersistence();
-  viewManager.onSnapshot(() => saver.save(produceTabs));
-  viewManager.onTabUpdated(() => saver.save(produceTabs));
+    // Per-window idle tab discard timer.
+    const discardTimer = setInterval(() => {
+      void viewManager.discardInactive(
+        Date.now(),
+        settingsStore.get().lifecycle.discardAfterMin,
+        downloads.busyWebContentsIds(),
+      );
+    }, DISCARD_CHECK_MS);
 
-  // M16: unload background tabs idle longer than lifecycle.discardAfterMin.
-  const DISCARD_CHECK_MS = 60_000;
-  const discardTimer = setInterval(() => {
-    void viewManager.discardInactive(
-      Date.now(),
-      settingsStore.get().lifecycle.discardAfterMin,
-      downloads.busyWebContentsIds(),
-    );
-  }, DISCARD_CHECK_MS);
-  win.once('closed', () => { clearInterval(discardTimer); });
-
-  // Defer seeding until the renderer bundle has loaded so the tabs:snapshot
-  // broadcast lands on a renderer that has registered its IPC listeners.
-  // (setImmediate fires too early — at that tick the renderer process exists
-  // but React hasn't mounted and useTabBridge hasn't subscribed yet.)
-  win.webContents.once('did-finish-load', () => {
-    const persisted = settingsStore.get().lifecycle.restoreTabsOnLaunch
-      ? loadPersistedTabs(store)
-      : null;
-    seedTabs(viewManager, persisted);
-  });
-
-  // 4. M4: mouse-leave dim — construct watcher + dim controller, wire listeners.
-  const watcher = new CursorWatcher({
-    getCursorPoint: () => screen.getCursorScreenPoint(),
-    getWindowBounds: () => (win.isDestroyed() ? null : win.getBounds()),
-    settings: settingsStore.get().mouseLeave,
-  });
-  const dim = new DimController();
-
-  const getWorkArea = (): Electron.Rectangle => {
-    const b = win.getBounds();
-    try { return screen.getDisplayMatching(b).workArea; }
-    catch { return screen.getPrimaryDisplay().workArea; }
-  };
-  const emitWindowMoved = (): void => {
-    edgeDock.dispatch({
-      type: 'WINDOW_MOVED', bounds: win.getBounds(), workArea: getWorkArea(),
-      displayBounds: screen.getAllDisplays().map((d) => d.bounds),
+    // A save triggered by another window can race this renderer's first load.
+    // Keep the original tabs in the workspace until seeding completes.
+    let pendingTabs = opts?.persistedTabs ?? null;
+    win.webContents.once('did-finish-load', () => {
+      seedTabs(viewManager, pendingTabs, opts?.initialUrl);
+      pendingTabs = null;
     });
-  };
 
-  // M13: clear OS title text while dimmed (Alt+Tab tooltip / taskbar hover
-  // / window title bar all show no string). Restored on dim clear.
-  const APP_TITLE = 'sidebrowser';
+    // Per-window Dim + EdgeDock + CursorWatcher (supports dual-monitor shared-edge fade).
+    const dim = new DimController();
+    const getWorkArea = (): Rectangle => {
+      const b = win.getBounds();
+      try { return screen.getDisplayMatching(b).workArea; }
+      catch { return screen.getPrimaryDisplay().workArea; }
+    };
 
-  const edgeDock = new EdgeDock({
-    setWindowX: (x) => { const b = win.getBounds(); win.setBounds({ ...b, x: Math.round(x) }); },
-    setWindowPosition: (x, y) => {
-      win.setBounds({ ...win.getBounds(), x: Math.round(x), y: Math.round(y) });
-    },
-    getWindowBounds: () => win.getBounds(),
-    applyDim: () => {
+    const edgeDock = new EdgeDock({
+      setWindowX: (x) => {
+        if (win.isDestroyed()) return;
+        const b = win.getBounds();
+        win.setBounds({ ...b, x: Math.round(x) });
+      },
+      setWindowPosition: (x, y) => {
+        if (win.isDestroyed()) return;
+        win.setBounds({ ...win.getBounds(), x: Math.round(x), y: Math.round(y) });
+      },
+      setWindowOpacity: (opacity) => {
+        if (E2E_QUIET || win.isDestroyed()) return;
+        win.setOpacity(opacity);
+      },
+      setWindowIgnoreMouseEvents: (ignore) => {
+        if (E2E_QUIET || win.isDestroyed()) return;
+        win.setIgnoreMouseEvents(ignore);
+      },
+      getWindowBounds: () => win.getBounds(),
+      applyDim: () => {
+        const wc = viewManager.getActiveWebContents();
+        if (wc) void dim.apply(wc, settingsStore.get().dim);
+        if (!win.isDestroyed()) win.setTitle('');
+      },
+      clearDim: () => {
+        void dim.clear();
+        if (!win.isDestroyed()) win.setTitle(APP_TITLE);
+      },
+      broadcastState: (s) => {
+        if (!win.isDestroyed()) {
+          if (sessions.size === 1 || sessions.keys().next().value === wcId) {
+            boundsPersister.markDirty(edgeDock.getVisibleBounds());
+          }
+          scheduleWorkspaceSave();
+        }
+        const nextActive = s.docked !== null || s.hidden;
+        if (nextActive !== edgeDockActive) {
+          edgeDockActive = nextActive;
+          applyEffectiveAlwaysOnTop(win, settingsStore.get().window.alwaysOnTop, edgeDockActive);
+        }
+        viewManager.setWindowHidden(s.hidden);
+        if (!win.isDestroyed()) win.webContents.send(IpcChannels.windowState, s);
+      },
+      now: () => Date.now(),
+      setInterval: (cb, ms) => setInterval(cb, ms),
+      clearInterval: (h) => { clearInterval(h); },
+      config: () => {
+        const s = settingsStore.get();
+        return {
+          edgeThresholdPx: s.window.edgeThresholdPx,
+          animationMs: s.edgeDock.animationMs,
+          triggerStripPx: s.edgeDock.triggerStripPx,
+          windowWidth: win.isDestroyed() ? s.window.width : win.getBounds().width,
+          enabled: s.edgeDock.enabled,
+          hideAtSharedEdge: s.edgeDock.hideAtSharedEdge,
+        };
+      },
+    });
+
+    const emitWindowMoved = (): void => {
+      if (win.isDestroyed()) return;
+      edgeDock.dispatch({
+        type: 'WINDOW_MOVED',
+        bounds: win.getBounds(),
+        workArea: getWorkArea(),
+        displayBounds: getDisplays().map((d) => d.bounds),
+      });
+    };
+
+    const watcher = new CursorWatcher({
+      getCursorPoint: () => screen.getCursorScreenPoint(),
+      getWindowBounds: () => (win.isDestroyed() ? null : edgeDock.getHitBounds()),
+      getEnterDelayMs: () =>
+        edgeDock.isFadeHidden() ? settingsStore.get().edgeDock.sharedEdgeDwellMs : 0,
+      settings: settingsStore.get().mouseLeave,
+    });
+
+    onPdfDialogStateChange = (open): void => {
+      pdfDialogCount += open ? 1 : -1;
+      if (win.isDestroyed()) return;
+      if (open) edgeDock.dispatch({ type: 'MOUSE_ENTER' });
+      else if (pdfDialogCount === 0 && process.env['SIDEBROWSER_E2E'] !== '1') {
+        const inside = isCursorInside(screen.getCursorScreenPoint(), win.getBounds());
+        edgeDock.dispatch({ type: inside ? 'MOUSE_ENTER' : 'MOUSE_LEAVE' });
+      }
+    };
+    watcher.onLeave(() => {
+      if (pdfDialogCount === 0) edgeDock.dispatch({ type: 'MOUSE_LEAVE' });
+    });
+    watcher.onEnter(() => edgeDock.dispatch({ type: 'MOUSE_ENTER' }));
+
+    const syncDim = (): void => {
+      if (!edgeDock.getState().dimmed) return;
       const wc = viewManager.getActiveWebContents();
       if (wc) void dim.apply(wc, settingsStore.get().dim);
-      if (!win.isDestroyed()) win.setTitle('');
-    },
-    clearDim: () => {
-      void dim.clear();
-      if (!win.isDestroyed()) win.setTitle(APP_TITLE);
-    },
-    broadcastState: (s) => {
-      // Windows does not reliably emit 'moved' for programmatic setBounds.
-      // Save the logical visible bounds on state transitions as well.
-      if (!win.isDestroyed()) boundsPersister.markDirty(edgeDock.getVisibleBounds());
-      // M14: edge-dock force-overrides alwaysOnTop while the window is engaged
-      // with an edge (docked/hidden/animating). On DOCKED_NONE we revert to the
-      // user's setting. Compute before the IPC so the renderer sees consistent
-      // state.
-      const nextActive = s.docked !== null || s.hidden;
-      if (nextActive !== edgeDockActive) {
-        edgeDockActive = nextActive;
-        applyEffectiveAlwaysOnTop(win, settingsStore.get().window.alwaysOnTop, edgeDockActive);
+      else void dim.clear();
+    };
+    viewManager.onSnapshot(syncDim);
+
+    const onMoveOrResize = (): void => {
+      emitWindowMoved();
+      if (sessions.size === 1 || sessions.keys().next().value === wcId) {
+        boundsPersister.markDirty(edgeDock.getVisibleBounds());
       }
-      // M16: fully hidden at the edge → stop rendering the page + auto-mute.
-      viewManager.setWindowHidden(s.hidden);
-      if (!win.isDestroyed()) win.webContents.send(IpcChannels.windowState, s);
+      scheduleWorkspaceSave();
+    };
+    win.on('moved', onMoveOrResize);
+    win.on('resize', onMoveOrResize);
+
+    win.once('ready-to-show', () => {
+      if (!win.isDestroyed()) {
+        win.webContents.send(IpcChannels.appReady, { settings: settingsStore.get() });
+      }
+      emitWindowMoved();
+    });
+
+    const onDisplayChanged = (): void => {
+      if (win.isDestroyed()) return;
+      const b = win.getBounds();
+      const center = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+      const nearest = screen.getDisplayNearestPoint(center);
+      const insideAny = getDisplays().some((d) =>
+        center.x >= d.workArea.x && center.x < d.workArea.x + d.workArea.width
+        && center.y >= d.workArea.y && center.y < d.workArea.y + d.workArea.height,
+      );
+      const kind = edgeDock.getState().kind;
+      const needsReveal = kind === 'HIDING' || kind === 'REVEALING' ||
+        kind === 'HIDDEN_LEFT' || kind === 'HIDDEN_RIGHT';
+      edgeDock.dispatch({
+        type: 'DISPLAY_CHANGED',
+        bounds: b,
+        workArea: nearest.workArea,
+        offscreen: !insideAny || needsReveal,
+      });
+      emitWindowMoved();
+      if (sessions.size === 1 || sessions.keys().next().value === wcId) {
+        boundsPersister.markDirty(edgeDock.getVisibleBounds());
+      }
+      scheduleWorkspaceSave();
+    };
+    screen.on('display-metrics-changed', onDisplayChanged);
+    screen.on('display-removed', onDisplayChanged);
+    screen.on('display-added', onDisplayChanged);
+
+    if (process.env['SIDEBROWSER_E2E'] !== '1') {
+      watcher.start();
+    }
+
+    // Snapshot while live when the last window is about to close so the saved
+    // workspace doesn't get cleared to empty.
+    win.on('close', () => {
+      if (!isQuitting && sessions.size === 1) {
+        commitWorkspace();
+        boundsPersister.flush();
+      }
+    });
+
+    win.once('closed', () => {
+      clearInterval(discardTimer);
+      watcher.stop();
+      edgeDock.dispose();
+      viewManager.destroy();
+      screen.removeListener('display-metrics-changed', onDisplayChanged);
+      screen.removeListener('display-removed', onDisplayChanged);
+      screen.removeListener('display-added', onDisplayChanged);
+      sessions.delete(wcId);
+      if (lastFocusedWcId === wcId) lastFocusedWcId = null;
+      // If other windows remain open (user closed one window, not quitting the
+      // whole app), drop the closed window from persisted workspace.
+      if (!isQuitting && sessions.size > 0) {
+        commitWorkspace();
+      }
+    });
+
+    const managedSession: WindowSession = {
+      wcId,
+      snapshotTabs: () => pendingTabs ?? viewManager.serializeForPersistence(),
+      window: win,
+      viewManager,
+      watcher,
+      dim,
+      edgeDock,
+      cycler,
+      pdfFiles,
+      openPdf: () => pdfFiles.pickAndOpen(),
+      endCycle: () => cycler.end(),
+      isPdfDialogOpen: () => pdfDialogCount > 0,
+      isEdgeDockActive: () => edgeDockActive,
+      emitWindowMoved,
+      onDisplayChanged,
+      applySettingsChange: (settings, flags) => {
+        if (win.isDestroyed()) return;
+        viewManager.refreshAudio();
+        if (flags.mobileUaChanged) viewManager.refreshMobileUserAgent();
+        syncDim();
+        watcher.setDelayMs(settings.mouseLeave.delayMs);
+        if (flags.presetChanged) {
+          const b = win.getBounds();
+          if (b.width !== settings.window.width || b.height !== settings.window.height) {
+            const state = edgeDock.getState();
+            const anchorRight = state.kind === 'DOCKED_RIGHT' ||
+              (state.kind !== 'DOCKED_NONE' && state.mode === 'fade' &&
+                (state.kind === 'HIDDEN_RIGHT' || ('side' in state && state.side === 'right')));
+            const { width, height } = settings.window;
+            win.setBounds({ x: anchorRight ? b.x + b.width - width : b.x, y: b.y, width, height });
+          }
+        }
+        if (flags.edgeDockConfigChanged) {
+          edgeDock.dispatch({ type: 'CONFIG_CHANGED' });
+          emitWindowMoved();
+          if (sessions.size === 1 || sessions.keys().next().value === wcId) {
+            boundsPersister.markDirty(edgeDock.getVisibleBounds());
+          }
+        }
+        if (flags.alwaysOnTopChanged || flags.edgeDockConfigChanged) {
+          applyEffectiveAlwaysOnTop(win, settings.window.alwaysOnTop, edgeDockActive);
+        }
+        win.webContents.send(IpcChannels.settingsChanged, settings);
+      },
+      triggerCycleForTest: (direction) => {
+        viewManager.activateRelativeTab(direction);
+        if (!win.isDestroyed()) win.webContents.send(IpcChannels.cycleState, { active: true });
+      },
+      endCycleForTest: () => {
+        if (!win.isDestroyed()) win.webContents.send(IpcChannels.cycleState, { active: false });
+      },
+    };
+
+    sessions.set(wcId, managedSession);
+    lastFocusedWcId = wcId;
+    return managedSession;
+  };
+
+  // 4. Register single multi-window IPC router (with strict chrome-sender validation).
+  const disposeIpcRouter = registerIpcRouter(
+    {
+      resolveChromeSender: (sender: WebContents, senderFrame: WebFrameMain | null) => {
+        const s = sessions.get(sender.id);
+        if (!s || s.window.isDestroyed()) return null;
+        if (sender !== s.window.webContents || senderFrame !== s.window.webContents.mainFrame) {
+          return null;
+        }
+        return s;
+      },
+      createWindow: (url?: string) => {
+        openWindow({ initialUrl: url });
+      },
+      allWindows: () => sessions.values(),
+      broadcastToAll,
     },
-    now: () => Date.now(),
-    setInterval: (cb, ms) => setInterval(cb, ms),
-    clearInterval: (h) => { clearInterval(h); },
-    // Getter so live settings changes (M6) are picked up per-dispatch.
-    config: () => {
-      const s = settingsStore.get();
-      return {
-        edgeThresholdPx: s.window.edgeThresholdPx,
-        animationMs: s.edgeDock.animationMs,
-        triggerStripPx: s.edgeDock.triggerStripPx,
-        windowWidth: win.getBounds().width,
-        enabled: s.edgeDock.enabled,
-      };
+    settingsStore,
+    historyStore,
+    downloads,
+  );
+
+  // 5. Global Application Menu — routes shortcuts dynamically to the focused window.
+  installApplicationMenu({
+    onOpenPdf: () => { void getFocusedSession()?.pdfFiles.pickAndOpen(); },
+    onNewWindow: () => { openWindow(); },
+    onNewTab: () => { getFocusedSession()?.viewManager.createTab('about:blank'); },
+    onCloseActiveTab: () => { getFocusedSession()?.viewManager.closeActiveTab(); },
+    onReloadActive: () => { getFocusedSession()?.viewManager.reloadActive(); },
+    onHardReloadActive: () => { getFocusedSession()?.viewManager.reloadHardActive(); },
+    onGoBack: () => { getFocusedSession()?.viewManager.goBackActive(); },
+    onGoForward: () => { getFocusedSession()?.viewManager.goForwardActive(); },
+    onToggleDevTools: () => { getFocusedSession()?.viewManager.toggleDevToolsActive(); },
+    onResetZoom: () => { getFocusedSession()?.viewManager.resetActiveZoom(); },
+    onZoomIn: () => { getFocusedSession()?.viewManager.zoomActive('in'); },
+    onZoomOut: () => { getFocusedSession()?.viewManager.zoomActive('out'); },
+    onReopenClosedTab: () => { getFocusedSession()?.viewManager.reopenClosedTab(); },
+    emitToRenderer: (action) => {
+      const s = getFocusedSession();
+      if (s && !s.window.isDestroyed()) {
+        s.window.webContents.send(IpcChannels.chromeShortcut, { action });
+      }
     },
   });
 
+  // 6. Second-instance handler (focus existing window OR open a new window).
   app.on('second-instance', () => {
+    if (settingsStore.get().lifecycle.secondInstanceAction === 'new-window') {
+      openWindow();
+      return;
+    }
+    const target = getFocusedSession();
+    if (!target) {
+      openWindow();
+      return;
+    }
     handleSecondInstance({
-      isDestroyed: () => win.isDestroyed(),
-      isMinimized: () => win.isMinimized(),
-      restore: () => win.restore(),
-      show: () => win.show(),
-      focus: () => win.focus(),
-      forceRevealIfHidden: () => edgeDock.forceRevealIfHidden(),
+      isDestroyed: () => target.window.isDestroyed(),
+      isMinimized: () => target.window.isMinimized(),
+      restore: () => target.window.restore(),
+      show: () => target.window.show(),
+      focus: () => target.window.focus(),
+      forceRevealIfHidden: () => target.edgeDock.forceRevealIfHidden(),
     });
   });
 
-  ipcMain.handle(IpcChannels.nativeThemeGet, () => ({
-    shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
-  }));
-
+  // 7. Native theme fan-out across all windows.
   const onNativeThemeUpdated = (): void => {
     pdfToolbarThemes.refresh();
-    if (!win.isDestroyed()) {
-      win.webContents.send(IpcChannels.nativeThemeUpdated, {
-        shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
-      });
-    }
+    broadcastToAll(IpcChannels.nativeThemeUpdated, {
+      shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+    });
   };
   nativeTheme.on('updated', onNativeThemeUpdated);
 
-  // M4 direct dim wiring replaced: mouse events now route through EdgeDock.
-  // Native PDF dialogs extend beyond the side window. Keep the parent
-  // revealed while selecting a file, then resume the normal cursor policy.
-  onPdfDialogStateChange = (open): void => {
-    pdfDialogCount += open ? 1 : -1;
-    if (win.isDestroyed()) return;
-    if (open) edgeDock.dispatch({ type: 'MOUSE_ENTER' });
-    else if (pdfDialogCount === 0 && process.env['SIDEBROWSER_E2E'] !== '1') {
-      const inside = isCursorInside(screen.getCursorScreenPoint(), win.getBounds());
-      edgeDock.dispatch({ type: inside ? 'MOUSE_ENTER' : 'MOUSE_LEAVE' });
-    }
-  };
-  watcher.onLeave(() => {
-    if (pdfDialogCount === 0) edgeDock.dispatch({ type: 'MOUSE_LEAVE' });
-  });
-  watcher.onEnter(() => edgeDock.dispatch({ type: 'MOUSE_ENTER' }));
-
-  // M4 retarget behavior preserved (dim-only; unrelated to EdgeDock).
-  viewManager.onSnapshot(() => {
-    if (!dim.isActive) return;
-    const wc = viewManager.getActiveWebContents();
-    if (wc) void dim.retarget(wc, settingsStore.get().dim);
-  });
-
-  // 5. Window bounds persistence — debounced on every move/resize.
-  win.on('moved', () => {
-    emitWindowMoved();
-    boundsPersister.markDirty(edgeDock.getVisibleBounds());
-  });
-  win.on('resize', () => {
-    emitWindowMoved();
-    boundsPersister.markDirty(edgeDock.getVisibleBounds());
-  });
-
-  // 6. Live-apply fan-out. Fires on every settingsStore.update(). Spec §7 +
-  // plan §Task 8 live-apply matrix: dim (restyle if active), mouse-leave
-  // delay (swap via setDelayMs), window resize only on preset CHANGE (M9:
-  // decoupled from runtime bounds so user drag-resize is not reverted), and
-  // the renderer broadcast. EdgeDock config is a getter — it picks up fresh
-  // values on its next dispatch without explicit poke.
-  let lastPreset = settingsStore.get().window.preset;
-  let lastAlwaysOnTop = settingsStore.get().window.alwaysOnTop;
-  let lastEdgeDockEnabled = settingsStore.get().edgeDock.enabled;
+  // 8. Settings live-apply fan-out across all windows.
+  let lastSettings = settingsStore.get();
   settingsStore.onChanged((settings) => {
     pdfToolbarThemes.refresh();
-    // M16: browsing.muteWhenHidden may have changed.
-    viewManager.refreshAudio();
-    if (dim.isActive) void dim.restyle(settings.dim);
-    watcher.setDelayMs(settings.mouseLeave.delayMs);
-    if (settings.window.preset !== lastPreset) {
-      lastPreset = settings.window.preset;
-      const b = win.getBounds();
-      if (b.width !== settings.window.width || b.height !== settings.window.height) {
-        win.setBounds({ ...b, width: settings.window.width, height: settings.window.height });
-      }
-    }
-    const edgeDockEnabledChanged = lastEdgeDockEnabled !== settings.edgeDock.enabled;
-    if (edgeDockEnabledChanged) {
-      edgeDock.dispatch({ type: 'CONFIG_CHANGED' });
-      emitWindowMoved();
-      boundsPersister.markDirty(edgeDock.getVisibleBounds());
-    }
-    lastEdgeDockEnabled = settings.edgeDock.enabled;
-    if (settings.window.alwaysOnTop !== lastAlwaysOnTop || edgeDockEnabledChanged) {
-      lastAlwaysOnTop = settings.window.alwaysOnTop;
-      applyEffectiveAlwaysOnTop(win, settings.window.alwaysOnTop, edgeDockActive);
-    }
-    if (!win.isDestroyed()) {
-      // If a renderer isn't yet listening (e.g. a test hook calls updateSettings
-      // before React mount / did-finish-load), the broadcast drops silently.
-      // Task 9's getSettings().then(setSettings) on mount is the authoritative
-      // first-paint path; app:ready is a backup hint.
-      win.webContents.send(IpcChannels.settingsChanged, settings);
+    const presetChanged = settings.window.preset !== lastSettings.window.preset;
+    const alwaysOnTopChanged = settings.window.alwaysOnTop !== lastSettings.window.alwaysOnTop;
+    const edgeDockConfigChanged =
+      presetChanged ||
+      settings.window.edgeThresholdPx !== lastSettings.window.edgeThresholdPx ||
+      settings.edgeDock.triggerStripPx !== lastSettings.edgeDock.triggerStripPx ||
+      settings.edgeDock.enabled !== lastSettings.edgeDock.enabled ||
+      settings.edgeDock.hideAtSharedEdge !== lastSettings.edgeDock.hideAtSharedEdge;
+    const mobileUaChanged = settings.browsing.mobileUserAgent !== lastSettings.browsing.mobileUserAgent;
+    lastSettings = settings;
+
+    for (const s of sessions.values()) {
+      s.applySettingsChange(settings, {
+        presetChanged,
+        alwaysOnTopChanged,
+        edgeDockConfigChanged,
+        mobileUaChanged,
+      });
     }
   });
 
-  // 7. app:ready broadcast + initial EdgeDock seed (one-shot on ready-to-show).
-  win.once('ready-to-show', () => {
-    if (!win.isDestroyed()) {
-      win.webContents.send(IpcChannels.appReady, { settings: settingsStore.get() });
+  // 9. Restore previous workspace (multi-window) or legacy single-window session.
+  const restoreTabs = settingsStore.get().lifecycle.restoreTabsOnLaunch;
+  const savedWorkspace = restoreTabs ? sanitizeWorkspace(tabStore.get('workspace')) : null;
+  if (savedWorkspace && savedWorkspace.windows.length > 0) {
+    for (const w of savedWorkspace.windows) {
+      openWindow({ bounds: w.bounds, persistedTabs: w.tabs });
     }
-    emitWindowMoved();
-  });
+  } else {
+    const legacyTabs = restoreTabs ? loadPersistedTabs(tabStore) : null;
+    openWindow({ persistedTabs: legacyTabs });
+  }
 
-  // 8. Display topology changes cancel animations and recover hidden/offscreen windows.
-  const onDisplayChanged = (): void => {
-    if (win.isDestroyed()) return;
-    const b = win.getBounds();
-    const center = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
-    const nearest = screen.getDisplayNearestPoint(center);
-    // A window spanning two displays is valid; requiring full containment in
-    // one display would unexpectedly move it on unrelated metrics changes.
-    const insideAny = screen.getAllDisplays().some(d =>
-      center.x >= d.workArea.x && center.x < d.workArea.x + d.workArea.width
-      && center.y >= d.workArea.y && center.y < d.workArea.y + d.workArea.height);
-    const kind = edgeDock.getState().kind;
-    const needsReveal = kind === 'HIDING' || kind === 'REVEALING' ||
-      kind === 'HIDDEN_LEFT' || kind === 'HIDDEN_RIGHT';
-    edgeDock.dispatch({
-      type: 'DISPLAY_CHANGED',
-      bounds: b,
-      workArea: nearest.workArea, // always populated — nearest display if offscreen
-      offscreen: !insideAny || needsReveal,
-    });
-    emitWindowMoved();
-    boundsPersister.markDirty(edgeDock.getVisibleBounds());
-  };
-  screen.on('display-metrics-changed', onDisplayChanged);
-  screen.on('display-removed', onDisplayChanged);
-  screen.on('display-added', onDisplayChanged);
-
+  // 10. E2E test hooks — preserve full compatibility with single-window specs
+  // while exposing multi-window hooks.
   if (process.env['SIDEBROWSER_E2E'] === '1') {
+    const primary = (): WindowSession => {
+      const s = getFocusedSession();
+      if (!s) throw new Error('No open sidebrowser window');
+      return s;
+    };
     (globalThis as Record<string, unknown>)['__sidebrowserTestHooks'] = {
-      fireLeaveNow: () => watcher.emitLeaveNow(),
-      fireEnterNow: () => watcher.emitEnterNow(),
-      getActiveWebContents: () => viewManager.getActiveWebContents(),
-      isPdfDialogOpen: () => pdfDialogCount > 0,
-      getWebContentsByUrlSubstring: (s: string) => viewManager.getWebContentsByUrlSubstring(s),
-      emitWindowMoved,
-      emitDisplayChanged: onDisplayChanged,
-      getEdgeDockState: () => edgeDock.getState(),
-      getWindowBounds: () => win.getBounds(),
-      setWindowBounds: (b: Rectangle) => win.setBounds(b),
-      // M6 Task 8 hooks.
+      fireLeaveNow: () => primary().watcher.emitLeaveNow(),
+      fireEnterNow: () => primary().watcher.emitEnterNow(),
+      getActiveWebContents: () => primary().viewManager.getActiveWebContents(),
+      isPdfDialogOpen: () => primary().isPdfDialogOpen(),
+      getWebContentsByUrlSubstring: (s: string) => {
+        for (const sess of sessions.values()) {
+          const wc = sess.viewManager.getWebContentsByUrlSubstring(s);
+          if (wc) return wc;
+        }
+        return null;
+      },
+      emitWindowMoved: () => primary().emitWindowMoved(),
+      emitDisplayChanged: () => primary().onDisplayChanged(),
+      getEdgeDockState: () => primary().edgeDock.getState(),
+      getWindowBounds: () => primary().window.getBounds(),
+      setWindowBounds: (b: Rectangle) => primary().window.setBounds(b),
       getSettings: (): Settings => settingsStore.get(),
       updateSettings: (p: SettingsPatch): Settings => settingsStore.update(p),
-      getActiveViewBounds: () => viewManager.getActiveBoundsForTest(),
-      flushWindowBounds: () => { boundsPersister.flush(); },
-      requestWindowClose: () => win.close(),
-      getIsWindowVisible: () => !win.isDestroyed() && win.isVisible(),
-      // M11 zoom hooks.
-      // M16: the tab's logical zoom (mobile tabs zoom via CDP metrics, so
-      // webContents.getZoomFactor() stays 1 for them).
+      getActiveViewBounds: () => primary().viewManager.getActiveBoundsForTest(),
+      flushWindowBounds: () => {
+        commitWorkspace();
+        boundsPersister.flush();
+      },
+      requestWindowClose: () => primary().window.close(),
+      getIsWindowVisible: () => !primary().window.isDestroyed() && primary().window.isVisible(),
       getActiveZoomFactor: (): number => {
-        const id = viewManager.getActiveId();
-        return id === null ? 1.0 : viewManager.getZoom(id);
+        const vm = primary().viewManager;
+        const id = vm.getActiveId();
+        return id === null ? 1.0 : vm.getZoom(id);
       },
       emitZoomChange: (dir: 'in' | 'out'): void => {
-        const wc = viewManager.getActiveWebContents();
+        const wc = primary().viewManager.getActiveWebContents();
         if (wc) wc.emit('zoom-changed', null, dir);
       },
-      triggerResetZoom: (): void => { viewManager.resetActiveZoom(); },
-      // M12 history hooks.
+      triggerResetZoom: (): void => { primary().viewManager.resetActiveZoom(); },
       seedHistory: (entries: HistoryEntry[]): void => historyStore.seed(entries),
       getHistoryAll: (): HistoryEntry[] => historyStore.all(),
-      // M13 cycle hooks. CDP keyboard events bypass before-input-event in
-      // Playwright; these mirror what TabCycler would do so E2E can exercise
-      // the cycle + drawer integration end-to-end.
-      triggerCycle: (direction: 1 | -1): void => e2eCyclerTrigger(direction),
-      endCycle: (): void => e2eCyclerEnd(),
-      // M13 chrome-dim assertion hook.
-      getWindowTitle: (): string => (win.isDestroyed() ? '' : win.getTitle()),
-      // M13 context-menu hook. Runs the same template builder ViewManager
-      // would for a real context-menu event, returning labels in order so the
-      // spec can assert the menu structure without dealing with the native
-      // popup menu (which Playwright cannot query).
+      triggerCycle: (direction: 1 | -1): void => primary().triggerCycleForTest(direction),
+      endCycle: (): void => primary().endCycleForTest(),
+      getWindowTitle: (): string => (primary().window.isDestroyed() ? '' : primary().window.getTitle()),
       simulateContextMenu: (
-        wc: Electron.WebContents,
+        wc: WebContents,
         params: { linkURL?: string; selectionText?: string },
       ): string[] => {
         const tpl = buildContextMenuTemplateForTest(
@@ -740,69 +975,44 @@ app.whenReady().then(() => {
         );
         return tpl.map((i) => i.label ?? (i.type === 'separator' ? '---' : ''));
       },
-      // M17 hooks.
-      getActiveViewVisible: (): boolean | null => viewManager.getActiveViewVisibleForTest(),
-      getIsMinimized: (): boolean => !win.isDestroyed() && win.isMinimized(),
-      // M16 hooks.
-      crashActive: (): void => { viewManager.getActiveWebContents()?.forcefullyCrashRenderer(); },
-      unloadTab: (id: string): boolean => viewManager.unloadTab(id),
+      getActiveViewVisible: (): boolean | null => primary().viewManager.getActiveViewVisibleForTest(),
+      getIsMinimized: (): boolean => !primary().window.isDestroyed() && primary().window.isMinimized(),
+      crashActive: (): void => { primary().viewManager.getActiveWebContents()?.forcefullyCrashRenderer(); },
+      unloadTab: (id: string): boolean => primary().viewManager.unloadTab(id),
       discardNow: (minutes: number): Promise<string[]> =>
-        viewManager.discardInactive(Date.now() + minutes * 60_000 + 1, minutes, downloads.busyWebContentsIds()),
-      reopenClosedTab: (): boolean => viewManager.reopenClosedTab(),
-      zoomActive: (action: 'in' | 'out' | 'reset'): void => { viewManager.zoomActive(action); },
-      setWindowHidden: (hidden: boolean): void => { viewManager.setWindowHidden(hidden); },
-      isActiveAudioMuted: (): boolean => viewManager.getActiveWebContents()?.isAudioMuted() ?? false,
+        primary().viewManager.discardInactive(
+          Date.now() + minutes * 60_000 + 1,
+          minutes,
+          downloads.busyWebContentsIds(),
+        ),
+      reopenClosedTab: (): boolean => primary().viewManager.reopenClosedTab(),
+      zoomActive: (action: 'in' | 'out' | 'reset'): void => { primary().viewManager.zoomActive(action); },
+      setWindowHidden: (hidden: boolean): void => { primary().viewManager.setWindowHidden(hidden); },
+      isActiveAudioMuted: (): boolean => primary().viewManager.getActiveWebContents()?.isAudioMuted() ?? false,
       sendShortcut: (action: string): void => {
+        const win = primary().window;
         if (!win.isDestroyed()) win.webContents.send(IpcChannels.chromeShortcut, { action });
       },
+      getWindowCount: (): number => sessions.size,
+      openNewWindow: (url?: string): void => { openWindow({ initialUrl: url }); },
     };
-  } else {
-    watcher.start();
   }
-  win.once('closed', () => {
-    watcher.stop();
-    pdfToolbarThemes.dispose();
-    edgeDock.dispose();
-    screen.removeListener('display-metrics-changed', onDisplayChanged);
-    screen.removeListener('display-removed', onDisplayChanged);
-    screen.removeListener('display-added', onDisplayChanged);
-    nativeTheme.off('updated', onNativeThemeUpdated);
-  });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      // TODO(post-v1-Windows): macOS activate path still has gaps — the
-      // initialBounds snapshot is stale (no fresh boundsPersister.loadOrDefault
-      // call) and tab persistence isn't re-attached, so reactivated windows
-      // lose their saved tab state. Spec §17 ships v1 as Windows-only, so
-      // this is best-effort. Extract a shared bootstrapWindow helper when
-      // adding macOS support. Browsing defaults below now read live from
-      // settingsStore, matching the primary-window wiring.
-      const newWin = createWindow(initialBounds, settingsStore.get().window.alwaysOnTop);
-      const newViewManager = new ViewManager(newWin, () => {
-        const s = settingsStore.get();
-        return {
-          defaultIsMobile: s.browsing.defaultIsMobile,
-          mobileUserAgent: s.browsing.mobileUserAgent,
-          muteWhenHidden: s.browsing.muteWhenHidden,
-        };
-      }, historyRecorder);
-      const newPdfFiles = createPdfFiles(newWin, newViewManager);
-      newViewManager.onTabAttach((wc) => pdfToolbarThemes.attach(wc));
-      registerIpcRouter(newWin, newViewManager, settingsStore, historyStore, downloads, () => newPdfFiles.pickAndOpen());
-      newWin.webContents.once('did-finish-load', () => {
-        newViewManager.createTab('about:blank');
-      });
-    }
+    if (sessions.size === 0) openWindow();
   });
 
-  // 9. Before-quit: flush both bounds debounce and tab-save debounce so the
-  // last rect/tab-state mutation always hits disk.
+  // 11. Before-quit: flush all pending state and clean up app-wide resources.
   app.on('before-quit', () => {
+    isQuitting = true;
+    commitWorkspace();
     settingsStore.flush();
     boundsPersister.flush();
-    saver.flush();
     historyStore.flush();
+    downloads.dispose();
+    pdfToolbarThemes.dispose();
+    nativeTheme.off('updated', onNativeThemeUpdated);
+    disposeIpcRouter();
   });
 }).catch((err: unknown) => {
   console.error('[sidebrowser] bootstrap failed:', err);

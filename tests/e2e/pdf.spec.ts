@@ -37,6 +37,12 @@ async function withApp(run: (app: ElectronApplication, chrome: Page, path: strin
   const pdf = samplePdf();
   writeFileSync(path, pdf);
   const server = createServer((req, res) => {
+    if (req.url === '/embed' || req.url === '/iframe') {
+      res.setHeader('Content-Type', 'text/html');
+      const element = req.url === '/embed' ? '<embed type="application/pdf" src="/inline.pdf">' : '<iframe src="/inline.pdf"></iframe>';
+      res.end(`<html><body>${element}</body></html>`);
+      return;
+    }
     if (req.url === '/links') {
       res.setHeader('Content-Type', 'text/html');
       res.end('<html><head><title>PDF links</title></head><body><a id="inline" href="/inline.pdf">Read PDF</a><a id="attachment" href="/attachment.pdf">Download PDF</a></body></html>');
@@ -253,6 +259,58 @@ test.describe('PDF reader', () => {
     });
   });
 
+  test('an inline PDF without a filename switches a mobile tab to the reader', async () => {
+    await withApp(async (app, chrome, _path, base) => {
+      await navigateActive(chrome, `${base}/document`);
+      await expectReader(app, chrome, `${base}/document`);
+      await expect(chrome.getByTestId('topbar-ua-toggle')).toBeDisabled();
+    });
+  });
+
+  test('an embedded PDF leaves the parent page in mobile mode', async () => {
+    await withApp(async (app, chrome, _path, base) => {
+      for (const tag of ['iframe', 'embed']) {
+        await navigateActive(chrome, `${base}/${tag}`, app);
+        await expect.poll(() => app.evaluate(async () => {
+          const hooks = (globalThis as unknown as { __sidebrowserTestHooks: { getActiveWebContents(): Electron.WebContents } }).__sidebrowserTestHooks;
+          const viewer = hooks.getActiveWebContents().mainFrame.framesInSubtree.find(
+            (f) => f.url.startsWith('chrome-extension://'),
+          );
+          return viewer?.executeJavaScript("document.querySelector('pdf-viewer')?.loadState_");
+        }), { timeout: 15_000 }).toBe('success');
+        const { activeId, tabs } = await chrome.evaluate(() => window.sidebrowser.requestTabsSnapshot());
+        const tab = tabs.find((t) => t.id === activeId);
+        expect(tab?.isMobile, tag).toBe(true);
+        expect(tab?.isPdf, tag).toBeFalsy();
+      }
+    });
+  });
+
+  test('only the initiating window shows downloads and the requesting window opens the PDF', async () => {
+    await withApp(async (app, first, _path, base) => {
+      await navigateActive(first, `${base}/links`, app);
+      await first.evaluate(() => window.sidebrowser.newWindow());
+      const other = (): Page | undefined => app.windows().find((p) => p !== first && p.url().endsWith('/index.html'));
+      await expect.poll(() => Boolean(other())).toBe(true);
+      const second = other()!;
+      await waitForAddressBarReady(second);
+      await first.evaluate(async (url) => {
+        const { activeId } = await window.sidebrowser.requestTabsSnapshot();
+        await window.sidebrowser.navigate(activeId!, url);
+      }, `${base}/attachment.pdf`);
+      await expect(first.getByTestId('downloads-drawer')).toBeVisible();
+      await expect(second.getByTestId('topbar-downloads-toggle')).toBeVisible();
+      await expect(second.getByTestId('downloads-drawer')).toBeHidden();
+      await second.getByTestId('topbar-downloads-toggle').click();
+      await second.getByRole('button', { name: 'Open download.PDF', exact: true }).click();
+      await expect.poll(async () => second.evaluate(async () => {
+        const { activeId, tabs } = await window.sidebrowser.requestTabsSnapshot();
+        return tabs.find((tab) => tab.id === activeId)?.isPdf;
+      })).toBe(true);
+      expect((await first.evaluate(() => window.sidebrowser.requestTabsSnapshot())).tabs).toHaveLength(1);
+    });
+  });
+
   test('a PDF link in a mobile webpage switches to the desktop reader', async () => {
     await withApp(async (app, chrome, _path, base) => {
       await navigateActive(chrome, `${base}/links`, app);
@@ -458,11 +516,12 @@ test.describe('PDF reader', () => {
         const reference = await chrome.evaluate((url) => window.sidebrowser.createTab(url), pathToFileURL(path).href);
         await expectReader(app, chrome, pathToFileURL(path).href);
         await setup(zoom, y);
-        let expected: number[] = [];
-        await expect.poll(async () => { const next = await edges(); const same = JSON.stringify(next) === JSON.stringify(expected); expected = next; return same; }).toBe(true);
-        expect(immediate).toEqual(expected);
+        // PDFium may still be painting the reference at its initial scroll
+        // position even after two identical captures. Keep the original sample
+        // fixed and wait for the fresh reader to match it pixel for pixel.
+        await expect.poll(edges, { message: `fresh reader at zoom ${zoom}, y=${y}, ${color}` }).toEqual(immediate);
         await chrome.evaluate((id) => window.sidebrowser.activateTab(id), original.id);
-        await expect.poll(edges).toEqual(expected);
+        await expect.poll(edges).toEqual(immediate);
         await expect.poll(() => inPdf(app, `(() => { const v = document.querySelector('pdf-viewer').viewport; return { zoom: v.getZoom(), ...v.position }; })()`)).toEqual({ zoom, x: 0, y });
         await expect.poll(() => app.evaluate(async () => {
           const h = (globalThis as unknown as { __sidebrowserTestHooks: { getActiveWebContents: () => Electron.WebContents } }).__sidebrowserTestHooks;

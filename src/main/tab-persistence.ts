@@ -32,6 +32,7 @@ export interface PersistedTabs {
 
 interface StoreSchema {
   tabs?: unknown;
+  workspace?: unknown;
 }
 
 /**
@@ -151,9 +152,7 @@ export function createPersistedTabSaver(
  * M8 error-boundary hardening: try/catch Store construction so a corrupt
  * `sidebrowser-tabs.json` on disk degrades gracefully instead of crashing
  * the main-process bootstrap. On failure we return an in-memory fallback
- * implementing only the `get('tabs')` / `set('tabs', …)` surface that
- * `loadPersistedTabs` and `createPersistedTabSaver` actually use — the next
- * successful session will overwrite the corrupt file via the saver's flush.
+ * supporting both legacy tabs and multi-window workspace updates.
  *
  * The cast to `Store<StoreSchema>` is intentional: the fake only ships the
  * two methods we actually call on this instance anywhere in the codebase;
@@ -171,18 +170,14 @@ export function createTabStore(): Store<StoreSchema> {
   }
 }
 
-/**
- * In-memory no-op store used when electron-store construction throws.
- * Only `get('tabs')` and `set('tabs', …)` are ever called against the
- * returned instance (see `loadPersistedTabs` + `createPersistedTabSaver`);
- * the cast papers over the unused rest of the Store surface.
- */
+/** In-memory store used when electron-store construction throws. */
 function createFallbackTabStore(): Store<StoreSchema> {
-  const memory: { tabs?: unknown } = {};
+  const memory: StoreSchema = {};
   const fake = {
-    get: (key: 'tabs') => memory[key],
-    set: (key: 'tabs', value: unknown): void => {
-      memory[key] = value;
+    get: (key: keyof StoreSchema) => memory[key],
+    set: (key: keyof StoreSchema | StoreSchema, value?: unknown): void => {
+      if (typeof key === 'string') memory[key] = value;
+      else Object.assign(memory, key);
     },
   };
   return fake as unknown as Store<StoreSchema>;

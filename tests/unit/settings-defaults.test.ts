@@ -26,12 +26,15 @@ describe('DEFAULTS', () => {
     expect(DEFAULTS.edgeDock.enabled).toBe(true);
     expect(DEFAULTS.edgeDock.animationMs).toBe(200);
     expect(DEFAULTS.edgeDock.triggerStripPx).toBe(3);
+    expect(DEFAULTS.edgeDock.hideAtSharedEdge).toBe(true);
+    expect(DEFAULTS.edgeDock.sharedEdgeDwellMs).toBe(200);
   });
 
   it('has correct spec §7 default values for lifecycle and browsing', () => {
     // lifecycle
     expect(DEFAULTS.lifecycle.restoreTabsOnLaunch).toBe(true);
     expect(DEFAULTS.lifecycle.discardAfterMin).toBe(30);
+    expect(DEFAULTS.lifecycle.secondInstanceAction).toBe('focus');
 
     // browsing — assert UA equals the imported constant so a future UA bump
     // doesn't silently break this test (and the test doesn't duplicate the

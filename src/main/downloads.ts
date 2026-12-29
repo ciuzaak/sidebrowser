@@ -15,7 +15,8 @@ const NOTIFY_THROTTLE_MS = 250;
 
 interface Tracked {
   info: DownloadInfo;
-  item: DownloadItem;
+  /** Released once the download reaches a terminal state so Electron handles aren't retained. */
+  item: DownloadItem | null;
 }
 
 export interface DownloadsManagerDeps {
@@ -23,9 +24,11 @@ export interface DownloadsManagerDeps {
   getDirectory: () => string;
   /** Fired (throttled) whenever the list or any progress changes. */
   onChanged: () => void;
+  /** Show the drawer only in the window that initiated a new download. */
+  onStarted?: (webContentsId: number | null) => void;
   /** Electron shell bits, injected for testability. */
   openPath: (path: string) => Promise<string>;
-  openPdf: (path: string) => Promise<void>;
+  openPdf: (path: string, chromeId: number) => Promise<void>;
   showItemInFolder: (path: string) => void;
 }
 
@@ -44,7 +47,7 @@ export class DownloadsManager {
         event.preventDefault();
         const id = `dl-${++this.seq}`;
         this.items.set(id, {
-          item,
+          item: null,
           info: {
             id,
             filename: sanitizeFilename(item.getFilename()),
@@ -59,6 +62,7 @@ export class DownloadsManager {
           },
         });
         this.notifyNow();
+        this.deps.onStarted?.(webContents?.id ?? null);
         return;
       }
       const dir = this.deps.getDirectory();
@@ -68,7 +72,7 @@ export class DownloadsManager {
         // setSavePath below will surface the failure as an interrupted download.
       }
       const reserved = new Set(
-        [...this.items.values()].filter((t) => t.info.state === 'progressing').map((t) => t.info.path),
+        [...this.items.values()].filter((t) => t.item !== null).map((t) => t.info.path),
       );
       const path = uniqueFilename(dir, item.getFilename(), (p) => reserved.has(p) || existsSync(p));
       item.setSavePath(path);
@@ -86,7 +90,8 @@ export class DownloadsManager {
         webContentsId: webContents?.id ?? null,
         executable: kind === 'executable',
       };
-      this.items.set(id, { info, item });
+      const tracked: Tracked = { info, item };
+      this.items.set(id, tracked);
 
       item.on('updated', (_e, state) => {
         info.receivedBytes = item.getReceivedBytes();
@@ -98,9 +103,11 @@ export class DownloadsManager {
       item.once('done', (_e, state) => {
         info.receivedBytes = item.getReceivedBytes();
         info.state = state;
+        tracked.item = null;
         this.notifyNow();
       });
       this.notifyNow();
+      this.deps.onStarted?.(info.webContentsId);
     });
   }
 
@@ -110,10 +117,10 @@ export class DownloadsManager {
   }
 
   /** PDFs open in our reader; other finished, non-executable files use the OS. */
-  open(id: string): void {
+  open(id: string, chromeId: number): void {
     const t = this.items.get(id);
     if (t?.info.state !== 'completed' || t.info.executable) return;
-    if (extname(t.info.path).toLowerCase() === '.pdf') void this.deps.openPdf(t.info.path);
+    if (extname(t.info.path).toLowerCase() === '.pdf') void this.deps.openPdf(t.info.path, chromeId);
     else void this.deps.openPath(t.info.path);
   }
 
@@ -124,13 +131,20 @@ export class DownloadsManager {
 
   cancel(id: string): void {
     const t = this.items.get(id);
-    if (t?.info.state === 'progressing' || t?.info.state === 'interrupted') t.item.cancel();
+    if (t?.item && (t.info.state === 'progressing' || t.info.state === 'interrupted')) t.item.cancel();
+  }
+
+  dispose(): void {
+    if (this.notifyTimer !== null) {
+      clearTimeout(this.notifyTimer);
+      this.notifyTimer = null;
+    }
   }
 
   /** Remove finished entries (completed / cancelled / interrupted) from the list. */
   clear(): void {
     for (const [id, t] of this.items) {
-      if (t.info.state !== 'progressing') this.items.delete(id);
+      if (t.item === null) this.items.delete(id);
     }
     this.notifyNow();
   }
@@ -139,7 +153,7 @@ export class DownloadsManager {
   busyWebContentsIds(): Set<number> {
     const ids = new Set<number>();
     for (const t of this.items.values()) {
-      if (t.info.state === 'progressing' && t.info.webContentsId !== null) ids.add(t.info.webContentsId);
+      if (t.item !== null && t.info.webContentsId !== null) ids.add(t.info.webContentsId);
     }
     return ids;
   }

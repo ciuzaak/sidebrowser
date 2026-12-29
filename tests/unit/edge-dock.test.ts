@@ -40,6 +40,8 @@ function mk(overrides: Partial<EdgeDockConfig> = {}) {
   let currentX = 0;
 
   const setBoundsCalls: number[] = [];
+  const opacityCalls: number[] = [];
+  const ignoreMouseCalls: boolean[] = [];
   const broadcastCalls: WindowState[] = [];
   const applyDimCalls: number[] = []; // length === call count; value = Date.now() at call time
   const clearDimCalls: number[] = [];
@@ -52,6 +54,12 @@ function mk(overrides: Partial<EdgeDockConfig> = {}) {
     setWindowPosition: (x) => {
       currentX = x;
       setBoundsCalls.push(x);
+    },
+    setWindowOpacity: (o) => {
+      opacityCalls.push(o);
+    },
+    setWindowIgnoreMouseEvents: (ignore) => {
+      ignoreMouseCalls.push(ignore);
     },
     getWindowBounds: () => ({ x: currentX, y: 0, width: config.windowWidth, height: 852 }),
     applyDim: () => {
@@ -75,6 +83,8 @@ function mk(overrides: Partial<EdgeDockConfig> = {}) {
     dock,
     deps,
     setBoundsCalls,
+    opacityCalls,
+    ignoreMouseCalls,
     broadcastCalls,
     applyDimCalls,
     clearDimCalls,
@@ -383,6 +393,20 @@ describe('EdgeDock executor', () => {
 
   // -------------------------------------------------------------------------
   describe('config getter (live settings updates)', () => {
+    it('keeps a left trigger strip reachable when a preset shrinks a hidden window', () => {
+      const { dock, config, getCurrentX } = mk();
+      seedDockedLeft(dock);
+      dock.dispatch({ type: 'MOUSE_LEAVE' });
+      vi.advanceTimersByTime(220);
+      config.windowWidth = 375;
+      dock.dispatch({ type: 'CONFIG_CHANGED' });
+      expect(getCurrentX()).toBe(-372);
+      expect(dock.getState().kind).toBe('HIDDEN_LEFT');
+      config.triggerStripPx = 7;
+      dock.dispatch({ type: 'CONFIG_CHANGED' });
+      expect(getCurrentX()).toBe(-368);
+    });
+
     it('config getter read freshly per dispatch: mid-test animationMs change reflected in next effect', () => {
       // Hand-rolled deps so we can mutate cfgRef directly between dispatches.
       const cfgRef: EdgeDockConfig = { ...DEFAULTS, animationMs: 200 };
@@ -434,6 +458,89 @@ describe('EdgeDock executor', () => {
       // And concretely: ~7 ticks for the 100ms anim.
       expect(revealTickCount).toBeLessThanOrEqual(8);
       expect(revealTickCount).toBeGreaterThanOrEqual(6);
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  describe('dual-monitor shared-edge fade hiding', () => {
+    it('honors the latest pointer state when a reveal finishes', () => {
+      const { dock } = mk({ hideAtSharedEdge: true, animationMs: 200 });
+      dock.dispatch({
+        type: 'WINDOW_MOVED',
+        bounds: { x: 0, y: 0, width: 393, height: 852 },
+        workArea: WA,
+        displayBounds: [WA, { ...WA, x: -1920 }],
+      });
+      dock.dispatch({ type: 'MOUSE_LEAVE' });
+      vi.advanceTimersByTime(100);
+      dock.forceRevealIfHidden();
+      expect(dock.getState().kind).toBe('REVEALING');
+      dock.dispatch({ type: 'MOUSE_LEAVE' });
+      vi.advanceTimersByTime(440);
+      expect(dock.isFadeHidden()).toBe(true);
+
+      dock.dispatch({ type: 'MOUSE_ENTER' });
+      dock.dispatch({ type: 'MOUSE_LEAVE' });
+      dock.dispatch({ type: 'MOUSE_ENTER' });
+      vi.advanceTimersByTime(440);
+      expect(dock.getState().kind).toBe('DOCKED_LEFT');
+    });
+
+    it('fades out in place at a shared seam without moving x onto the neighbor monitor', () => {
+      const { dock, getCurrentX, opacityCalls, ignoreMouseCalls, broadcastCalls } = mk({
+        hideAtSharedEdge: true,
+        animationMs: 200,
+      });
+      dock.dispatch({
+        type: 'WINDOW_MOVED',
+        bounds: { x: 0, y: 0, width: 393, height: 852 },
+        workArea: WA,
+        displayBounds: [WA, { ...WA, x: -1920 }],
+      });
+      expect(dock.getState()).toMatchObject({ kind: 'DOCKED_LEFT', mode: 'fade' });
+
+      dock.dispatch({ type: 'MOUSE_LEAVE' });
+      vi.advanceTimersByTime(220);
+
+      expect(dock.getState()).toMatchObject({ kind: 'HIDDEN_LEFT', mode: 'fade', dimmed: true });
+      expect(dock.isFadeHidden()).toBe(true);
+      expect(getCurrentX()).toBe(0); // Never crossed onto the neighbor monitor!
+      expect(opacityCalls.at(-1)).toBe(0);
+      expect(ignoreMouseCalls.at(-1)).toBe(true);
+      expect(broadcastCalls.at(-1)).toEqual({ docked: 'left', hidden: true, dimmed: true });
+      // Hit bounds shrink to the narrow seam strip (min 4px), not the full 393px window.
+      expect(dock.getHitBounds()).toEqual({ x: 0, y: 0, width: 4, height: 852 });
+      expect(dock.getVisibleBounds().x).toBe(0);
+
+      // Reveal restores interactivity immediately and fades back to opacity 1.
+      dock.dispatch({ type: 'MOUSE_ENTER' });
+      expect(ignoreMouseCalls.at(-1)).toBe(false);
+      vi.advanceTimersByTime(220);
+      expect(dock.getState()).toMatchObject({ kind: 'DOCKED_LEFT', mode: 'fade', dimmed: false });
+      expect(opacityCalls.at(-1)).toBe(1);
+    });
+
+    it('disabling hideAtSharedEdge while fade-hidden restores opacity and mouse events immediately', () => {
+      const { dock, config, opacityCalls, ignoreMouseCalls } = mk({
+        hideAtSharedEdge: true,
+        animationMs: 0,
+      });
+      dock.dispatch({
+        type: 'WINDOW_MOVED',
+        bounds: { x: 0, y: 0, width: 393, height: 852 },
+        workArea: WA,
+        displayBounds: [WA, { ...WA, x: -1920 }],
+      });
+      dock.dispatch({ type: 'MOUSE_LEAVE' });
+      expect(dock.isFadeHidden()).toBe(true);
+      expect(opacityCalls.at(-1)).toBe(0);
+      expect(ignoreMouseCalls.at(-1)).toBe(true);
+
+      config.hideAtSharedEdge = false;
+      dock.dispatch({ type: 'CONFIG_CHANGED' });
+      expect(dock.getState().kind).toBe('DOCKED_NONE');
+      expect(opacityCalls.at(-1)).toBe(1);
+      expect(ignoreMouseCalls.at(-1)).toBe(false);
     });
   });
 });

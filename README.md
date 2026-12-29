@@ -16,7 +16,7 @@ Windows only，暂无移植 macOS 的计划。
 
 - **PDF 阅读**：新标签页点「Open PDF」或按 Ctrl+O 选择本地文件，在新标签页用内置阅读器打开。地址栏支持 Windows 绝对路径（包括资源管理器「复制文件地址」得到的带引号路径）；下载列表里点击已完成的 PDF，也在应用内打开。`.pdf` 地址、网页链接及重定向自动切到桌面模式；服务器强制下载的链接仍先下载。
 - **PDF 阅读器配色**：Settings → Appearance → PDF colors 支持 System / Dark / Light / Custom。Custom 提供预设色块、色相与明暗调色板、HEX 输入和预览；工具栏、侧栏、页间背景、菜单、对话框、批注面板、查找栏和滚动条统一配色，文字、图标、选中与悬停状态自动适配对比度；改色后立即生效，已打开或稍后打开的控件均会更新。PDF 页面内容保持原色；颜色会保存，刷新和重启后仍生效。
-- **贴边自动隐藏**（左/右均可）：窗口收起后留 3px 触发条，鼠标悬停即呼出。多屏交界处若收起会露在邻屏上，则保持可见，仅自动暗化；移到屏幕外侧边缘即可收起
+- **贴边自动隐藏**（左/右均可）：外侧边缘收起后默认留 3px 触发条。多屏交界处默认原地淡出，鼠标在边缘停留 200ms 后呼出。可在 Settings → Edge dock 调整停留时间，或关闭交界处隐藏、仅保留暗化
 - **鼠标离开自动变暗/模糊**：离开窗口后触发暗化 + 模糊滤镜，强度和效果均可在设置里调
 - **手机模拟（M10 hybrid CDP）**：UA + Client Hints 头 + Chromium device emulation + CDP touch/pointer override，让 X.com / B 站等靠 Client Hints 路由的站点也按真移动版渲染
 - **可定制搜索引擎（M11）**：默认 Google，内置 4 项（Google / DuckDuckGo / Bing / 百度）+ 用户可添加/删除自定义条目（含 `{query}` 占位符的 URL 模板）
@@ -30,7 +30,7 @@ Windows only，暂无移植 macOS 的计划。
 - **存储清理（M16）**：设置 → Storage 查看占用，「Clear cache」只清缓存不掉登录，「Clear all site data」全部清除（需二次确认）
 - **紧凑顶栏（M14 / M17）**：自绘最小化 / 关闭按钮；地址胶囊里收着手机/桌面 UA 切换和刷新/停止；前进按钮只在能前进时出现；加载进度细条、tab 数角标；tab 抽屉、查找条、下载抽屉都盖在页面上方，不挤压页面
 - **始终置顶**：能盖住 F11 全屏浏览器和视频播放器
-- **单实例锁**：已有实例时双击不会再开一个
+- **多窗口**：按 Ctrl+N 或从标签抽屉新建窗口。各窗口独立管理标签，共享设置、历史和下载。再次启动时默认聚焦已有窗口，也可在 Settings → Session 选择新建窗口
 - **System / Dark / Light 三档 chrome 主题**：Settings → Appearance 切换，System 跟随 OS 深色模式
 - **所有设置项均有 reset-to-default 按钮**
 
@@ -73,10 +73,12 @@ pnpm lint         # ESLint
 | 快捷键 | 功能 |
 |---|---|
 | `Ctrl+T` | 新 tab |
+| `Ctrl+N` | 新窗口 |
 | `Ctrl+O` | 选择本地 PDF，在新 tab 打开 |
 | `Ctrl+W` | 关闭当前 tab |
 | `Ctrl+L` | 聚焦地址栏 |
 | `Ctrl+R` / `F5` | 刷新 |
+| `Ctrl+Shift+R` | 忽略缓存刷新 |
 | `Alt+←` / `Alt+→` | 后退 / 前进 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换到下一个 / 上一个 tab（切换时展开 tab 抽屉）|
 | `Ctrl+,` | 打开/关闭设置抽屉 |
@@ -92,7 +94,7 @@ pnpm lint         # ESLint
 - **极端反移动端检测的站可能仍识别为桌面。** M10 用 hybrid CDP 翻 `userAgentData.mobile` / `(pointer:coarse)` / `(hover:none)` / `'ontouchstart' in window` + Sec-CH-UA-* 头，覆盖了大多数靠 UA + Client Hints + 媒体查询路由的站点（包括 X.com、B 站等）。但极端的 device fingerprinting（细到 GPU 型号 / 字体集 / 时钟偏移）仍可能被识别。
 - **手机模式下 Ctrl+滚轮不能缩放**（Chromium 的 device emulation 把它当成模拟双指捏合吃掉了）。用 Ctrl+= / Ctrl+- 或右键菜单的缩放项即可。
 - **不支持 macOS。**
-- **关闭窗口即退出，没有系统托盘。**
+- **关闭最后一个窗口即退出，没有系统托盘。**
 - **始终置顶对 DirectX exclusive fullscreen 无效**（极少数老游戏 / 部分 DRM 视频），这是 OS 层限制。
 - **无代码签名**，首次安装 SmartScreen 会叫，点"仍要运行"。
 - **无书签管理**。常去的站在新标签页的 Frequent 里。

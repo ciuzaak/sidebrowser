@@ -570,6 +570,16 @@ export class ViewManager {
     if (managed.tab.crashed !== null) this.updateTab(id, { crashed: null });
     managed.view.webContents.reload();
   }
+  reloadHard(id: string): void {
+    const managed = this.tabs.get(id);
+    if (!managed) return;
+    if (!managed.view) {
+      this.ensureView(id);
+      return;
+    }
+    if (managed.tab.crashed !== null) this.updateTab(id, { crashed: null });
+    managed.view.webContents.reloadIgnoringCache();
+  }
   /** M17: Stop button in the address pill. */
   stop(id: string): void {
     this.tabs.get(id)?.view?.webContents.stop();
@@ -589,7 +599,7 @@ export class ViewManager {
   setMobile(id: string, isMobile: boolean): void {
     const managed = this.tabs.get(id);
     if (!managed) return;
-    if (isMobile && isPdfUrl(managed.tab.url)) return;
+    if (isMobile && (managed.tab.isPdf || isPdfUrl(managed.tab.url))) return;
     if (!managed.view) {
       // Unloaded: just flip the flag; the page is created with the right UA.
       this.updateTab(id, { isMobile, favicon: null });
@@ -622,6 +632,26 @@ export class ViewManager {
   /** M16: re-evaluate every tab's effective mute (settings changed). */
   refreshAudio(): void {
     for (const m of this.tabs.values()) this.applyAudio(m);
+  }
+
+  /**
+   * Sync live mobileUserAgent changes to all loaded mobile tabs so
+   * `navigator.userAgent` and CDP Client Hints stay aligned with the
+   * session-level HTTP header rewriter.
+   */
+  refreshMobileUserAgent(): void {
+    const ua = this.getBrowsingDefaults().mobileUserAgent;
+    const meta = parseUaForMetadata(ua);
+    const size = this.webviewSize();
+    for (const managed of this.tabs.values()) {
+      if (!managed.tab.isMobile || !managed.view) continue;
+      const wc = managed.view.webContents;
+      if (wc.isDestroyed()) continue;
+      wc.setUserAgent(ua);
+      if (wc.debugger.isAttached()) {
+        void attachCdpEmulation(wc, meta, ua, size, managed.zoom);
+      }
+    }
   }
 
   /**
@@ -679,6 +709,11 @@ export class ViewManager {
   /** Ctrl+R / F5 handler. No-op when no tab is active. */
   reloadActive(): void {
     if (this.activeId) this.reload(this.activeId);
+  }
+
+  /** Ctrl+Shift+R handler. Bypass cache on the active tab. */
+  reloadHardActive(): void {
+    if (this.activeId) this.reloadHard(this.activeId);
   }
 
   /** Alt+Left handler. Delegates to `goBack(id)` so the can-go-back guard applies. */
@@ -1234,8 +1269,22 @@ export class ViewManager {
     const onStart = (): void => this.updateTab(id, { isLoading: true, crashed: null });
     const onStop = (): void => this.updateTab(id, { isLoading: false, ...navState() });
     const onFrameLoad = (): void => {
-      const isPdf = wc.mainFrame.framesInSubtree.some((frame) => isPdfViewerFrame(frame.url));
-      if (isPdf !== Boolean(this.tabs.get(id)?.tab.isPdf)) this.updateTab(id, { isPdf });
+      // Only a top-level PDF owns the viewer directly. An iframe containing a
+      // PDF must not change the parent page's viewport, UA or find controls.
+      const isPdf = wc.mainFrame.frames.some((frame) => isPdfViewerFrame(frame.url));
+      const managed = this.tabs.get(id);
+      if (!managed) return;
+      if (isPdf && managed.tab.isMobile) {
+        // Response served inline PDF without a .pdf URL suffix: switch to desktop
+        // viewport/UA immediately so the PDF viewer controls render properly.
+        detachCdpEmulation(wc);
+        removeMobileEmulation(wc);
+        wc.setUserAgent(desktopUa());
+        wc.setZoomFactor(managed.zoom);
+        this.updateTab(id, { isPdf: true, isMobile: false });
+        return;
+      }
+      if (isPdf !== Boolean(managed.tab.isPdf)) this.updateTab(id, { isPdf });
     };
     const onWillNavigate = (event: Electron.Event, url: string): void => {
       if (!this.tabs.get(id)?.tab.isMobile || !isPdfUrl(url)) return;

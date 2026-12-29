@@ -11,9 +11,11 @@ import {
 function makeDeps(): ShortcutDeps & {
   spies: {
     onOpenPdf: ReturnType<typeof vi.fn>;
+    onNewWindow: ReturnType<typeof vi.fn>;
     onNewTab: ReturnType<typeof vi.fn>;
     onCloseActiveTab: ReturnType<typeof vi.fn>;
     onReloadActive: ReturnType<typeof vi.fn>;
+    onHardReloadActive: ReturnType<typeof vi.fn>;
     onGoBack: ReturnType<typeof vi.fn>;
     onGoForward: ReturnType<typeof vi.fn>;
     onToggleDevTools: ReturnType<typeof vi.fn>;
@@ -25,9 +27,11 @@ function makeDeps(): ShortcutDeps & {
   };
 } {
   const onOpenPdf = vi.fn();
+  const onNewWindow = vi.fn();
   const onNewTab = vi.fn();
   const onCloseActiveTab = vi.fn();
   const onReloadActive = vi.fn();
+  const onHardReloadActive = vi.fn();
   const onGoBack = vi.fn();
   const onGoForward = vi.fn();
   const onToggleDevTools = vi.fn();
@@ -38,9 +42,11 @@ function makeDeps(): ShortcutDeps & {
   const emitToRenderer = vi.fn();
   return {
     onOpenPdf,
+    onNewWindow,
     onNewTab,
     onCloseActiveTab,
     onReloadActive,
+    onHardReloadActive,
     onGoBack,
     onGoForward,
     onToggleDevTools,
@@ -51,9 +57,11 @@ function makeDeps(): ShortcutDeps & {
     emitToRenderer,
     spies: {
       onOpenPdf,
+      onNewWindow,
       onNewTab,
       onCloseActiveTab,
       onReloadActive,
+      onHardReloadActive,
       onGoBack,
       onGoForward,
       onToggleDevTools,
@@ -91,13 +99,7 @@ function getSubmenu(
 
 describe('buildShortcutMenuTemplate', () => {
   // ── Test 1: Structure ─────────────────────────────────────────────────────
-  it('returns exactly one hidden top-level item with 16 submenu entries', () => {
-    // Spec §15 defined 9 logical shortcuts. M13 removed "Toggle Tab Drawer"
-    // (CmdOrCtrl+Tab) — TabCycler now owns Ctrl+Tab via before-input-event.
-    // The menu template has 16 physical entries (M16 added zoom in ×2, zoom
-    // out, find, reopen closed tab; PDF support adds Ctrl+O):
-    //  - Ctrl+R and F5 are two separate items that share onReloadActive.
-    //  - F12 DevTools.
+  it('returns exactly one hidden top-level item with 18 submenu entries', () => {
     const deps = makeDeps();
     const template = buildShortcutMenuTemplate(deps);
     expect(template).toHaveLength(1);
@@ -106,7 +108,7 @@ describe('buildShortcutMenuTemplate', () => {
     expect(top.visible).toBe(false);
 
     const submenu = getSubmenu(template);
-    expect(submenu).toHaveLength(16);
+    expect(submenu).toHaveLength(18);
   });
 
   // ── Test 2: Accelerators ──────────────────────────────────────────────────
@@ -114,8 +116,6 @@ describe('buildShortcutMenuTemplate', () => {
     const deps = makeDeps();
     const submenu = getSubmenu(buildShortcutMenuTemplate(deps));
 
-    // [labelSubstring, expectedAccelerator] — labelSubstring chosen to disambiguate
-    // the two Reload items (the F5 variant's label includes "F5").
     const expected: Array<[string, string]> = [
       ['New Tab', 'CmdOrCtrl+T'],
       ['Close Tab', 'CmdOrCtrl+W'],
@@ -133,6 +133,8 @@ describe('buildShortcutMenuTemplate', () => {
       ['Reopen Closed Tab', 'CmdOrCtrl+Shift+T'],
       ['Toggle DevTools', 'F12'],
       ['Open PDF', 'CmdOrCtrl+O'],
+      ['New Window', 'CmdOrCtrl+N'],
+      ['Hard Reload', 'CmdOrCtrl+Shift+R'],
     ];
     expect(submenu).toHaveLength(expected.length);
     for (let i = 0; i < expected.length; i++) {
@@ -142,11 +144,15 @@ describe('buildShortcutMenuTemplate', () => {
     }
   });
 
-  it('routes Ctrl+O to the PDF file picker', () => {
+  it('routes Ctrl+O to the PDF file picker and Ctrl+N to new window', () => {
     const deps = makeDeps();
-    const item = getSubmenu(buildShortcutMenuTemplate(deps)).find((i) => i.accelerator === 'CmdOrCtrl+O');
-    item!.click!();
+    const submenu = getSubmenu(buildShortcutMenuTemplate(deps));
+    submenu.find((i) => i.accelerator === 'CmdOrCtrl+O')!.click!();
+    submenu.find((i) => i.accelerator === 'CmdOrCtrl+N')!.click!();
+    submenu.find((i) => i.accelerator === 'CmdOrCtrl+Shift+R')!.click!();
     expect(deps.spies.onOpenPdf).toHaveBeenCalledOnce();
+    expect(deps.spies.onNewWindow).toHaveBeenCalledOnce();
+    expect(deps.spies.onHardReloadActive).toHaveBeenCalledOnce();
     expect(deps.spies.onNewTab).not.toHaveBeenCalled();
   });
 

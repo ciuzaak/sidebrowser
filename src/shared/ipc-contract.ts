@@ -100,6 +100,8 @@ export const IpcChannels = {
   /** R→M send (M17). Self-drawn window controls. */
   windowMinimize: 'window:minimize',
   windowClose: 'window:close',
+  /** R→M invoke. Open a new sidebrowser window in the same process. */
+  windowNew: 'window:new',
   /** R→M invoke (M17). Stop button in the address pill. */
   tabStop: 'tab:stop',
   /** R→M send (M17). TabDrawer overlay height; offsets the active view. */
@@ -121,6 +123,7 @@ export const IpcChannels = {
   downloadsList: 'downloads:list',
   /** M→R event (M16). Full downloads list after any change (throttled). */
   downloadsChanged: 'downloads:changed',
+  downloadsStarted: 'downloads:started',
   /** R→M send (M16). Download item actions. */
   downloadsOpen: 'downloads:open',
   downloadsShowInFolder: 'downloads:show-in-folder',
@@ -151,8 +154,8 @@ export interface IpcContract {
     response: void;
   };
   [IpcChannels.tabCreate]: {
-    /** Optional initial URL; defaults to about:blank. */
-    request: { url?: string };
+    /** Optional initial URL (defaults to about:blank) and activation flag (defaults to true). */
+    request: { url?: string; activate?: boolean };
     response: Tab;
   };
   [IpcChannels.tabClose]: {
@@ -308,6 +311,10 @@ export interface IpcContract {
     request: Record<string, never>;
     response: void;
   };
+  [IpcChannels.windowNew]: {
+    request: { url?: string };
+    response: void;
+  };
   [IpcChannels.viewSetTopInset]: {
     /** TabDrawer height in CSS px; 0 when the drawer closes. */
     request: { px: number };
@@ -349,6 +356,10 @@ export interface IpcContract {
   };
   [IpcChannels.downloadsChanged]: {
     request: DownloadInfo[];
+    response: void;
+  };
+  [IpcChannels.downloadsStarted]: {
+    request: Record<string, never>;
     response: void;
   };
   [IpcChannels.downloadsOpen]: {
