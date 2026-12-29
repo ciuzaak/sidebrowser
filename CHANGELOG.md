@@ -7,6 +7,33 @@ minor level (each numbered milestone bumps the minor version).
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-29
+
+### Added
+
+- Open independent windows with Ctrl+N or New window in the tab drawer.
+  Windows share settings, history, downloads and sign-in data. Session restore
+  remembers each open window's position, tabs and active tab.
+- Choose whether launching the app again focuses an existing window or opens
+  a new one in Settings → Session.
+- Fade docked windows in place at shared monitor edges. Hover at the edge for
+  200 ms by default to reveal them. Adjust the delay or disable shared-edge
+  hiding in Settings → Edge dock.
+- Reload without the cache with Ctrl+Shift+R. Open history entries in the
+  background with a middle click or Ctrl+click, and confirm before clearing
+  history on the new tab page.
+
+### Fixed
+
+- Keep the edge trigger reachable after resizing hidden windows and avoid
+  stale dimming when switching tabs or changing settings during an animation.
+- Open the downloads drawer only in the originating window and open PDFs in
+  the window where the user selects them.
+- Recognize inline PDF documents without a filename extension while keeping
+  pages with embedded PDFs in their original browsing mode.
+- Apply mobile user agent changes to loaded mobile tabs and recover invalid
+  settings on startup.
+
 ## [1.6.2] — 2026-10-19
 
 ### Fixed
