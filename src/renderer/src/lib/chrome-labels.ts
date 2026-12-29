@@ -6,11 +6,24 @@ function isBlank(url: string): boolean {
   return url === '' || url === 'about:blank';
 }
 
-/** Address-pill text: host for real URLs, placeholder for blank. */
+/** Address-pill text: host for http(s), decoded filename for file:, placeholder for blank. */
 export function pillLabelFor(url: string): string {
   if (isBlank(url)) return PILL_PLACEHOLDER;
   try {
-    return new URL(url).host || url;
+    const parsed = new URL(url);
+    if (parsed.host) return parsed.host;
+    if (parsed.protocol === 'file:') {
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      const last = segments[segments.length - 1];
+      if (last) {
+        try {
+          return decodeURIComponent(last);
+        } catch {
+          return last;
+        }
+      }
+    }
+    return url;
   } catch {
     return url;
   }

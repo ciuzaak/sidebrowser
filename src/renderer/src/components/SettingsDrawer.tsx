@@ -1,7 +1,7 @@
 import { ChevronsUpDown, RotateCcw, X, Plus } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, CSSProperties, ReactElement, ReactNode, RefObject } from 'react';
-import type { Settings, ThemeChoice, SearchEngine, PdfToolbarTheme } from '@shared/types';
+import type { Settings, ThemeChoice, SearchEngine, PdfToolbarTheme, SecondInstanceAction } from '@shared/types';
 import { DEFAULTS, BUILTIN_SEARCH_ENGINES } from '@shared/settings-defaults';
 import { nanoid } from 'nanoid';
 import { useSettingsStore } from '../store/settings-store';
@@ -376,6 +376,44 @@ export function SettingsDrawer({ open, onClose, toggleRef }: SettingsDrawerProps
               />
             }
           />
+          <Row
+            label="Hide at shared monitor edge"
+            rightSlot={
+              <ResetIcon
+                show={settings.edgeDock.hideAtSharedEdge !== DEFAULTS.edgeDock.hideAtSharedEdge}
+                onClick={() => void update({ edgeDock: { hideAtSharedEdge: DEFAULTS.edgeDock.hideAtSharedEdge } })}
+                testId="reset-edgedock-shared-edge"
+              />
+            }
+          >
+            <label className="mac-toggle">
+              <input
+                type="checkbox"
+                data-testid="settings-edgedock-shared-edge"
+                checked={settings.edgeDock.hideAtSharedEdge}
+                onChange={(e) => void update({ edgeDock: { hideAtSharedEdge: e.target.checked } })}
+              />
+            </label>
+          </Row>
+          {settings.edgeDock.hideAtSharedEdge && (
+            <Slider
+              label="Shared-edge hover dwell"
+              unit="ms"
+              testId="settings-edgedock-shared-dwell"
+              value={settings.edgeDock.sharedEdgeDwellMs}
+              min={0}
+              max={1000}
+              step={50}
+              onChange={(n) => void update({ edgeDock: { sharedEdgeDwellMs: n } })}
+              rightSlot={
+                <ResetIcon
+                  show={settings.edgeDock.sharedEdgeDwellMs !== DEFAULTS.edgeDock.sharedEdgeDwellMs}
+                  onClick={() => void update({ edgeDock: { sharedEdgeDwellMs: DEFAULTS.edgeDock.sharedEdgeDwellMs } })}
+                  testId="reset-edgedock-shared-dwell"
+                />
+              }
+            />
+          )}
         </Section>
 
         {/* ── 5. Session ──────────────────────────────────────── */}
@@ -426,6 +464,29 @@ export function SettingsDrawer({ open, onClose, toggleRef }: SettingsDrawerProps
               <option value="60">After 1 hour</option>
             </SelectField>
           </Row>
+          <Row
+            label="When launched again"
+            rightSlot={
+              <ResetIcon
+                show={settings.lifecycle.secondInstanceAction !== DEFAULTS.lifecycle.secondInstanceAction}
+                onClick={() =>
+                  void update({ lifecycle: { secondInstanceAction: DEFAULTS.lifecycle.secondInstanceAction } })
+                }
+                testId="reset-lifecycle-second-instance"
+              />
+            }
+          >
+            <SelectField
+              testId="settings-lifecycle-second-instance"
+              value={settings.lifecycle.secondInstanceAction}
+              onChange={(v) =>
+                void update({ lifecycle: { secondInstanceAction: v as SecondInstanceAction } })
+              }
+            >
+              <option value="focus">Focus window</option>
+              <option value="new-window">Open new window</option>
+            </SelectField>
+          </Row>
         </Section>
 
         {/* ── 6. Browsing ─────────────────────────────────────── */}
@@ -474,28 +535,11 @@ export function SettingsDrawer({ open, onClose, toggleRef }: SettingsDrawerProps
               />
             </label>
           </Row>
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-[var(--fg-muted)]">Mobile user agent</label>
-              <ResetIcon
-                show={settings.browsing.mobileUserAgent !== DEFAULTS.browsing.mobileUserAgent}
-                onClick={() =>
-                  void update({ browsing: { mobileUserAgent: DEFAULTS.browsing.mobileUserAgent } })
-                }
-                testId="reset-browsing-mobile-ua"
-              />
-            </div>
-            <input
-              type="text"
-              data-testid="settings-browsing-mobile-ua"
-              value={settings.browsing.mobileUserAgent}
-              onChange={(e) =>
-                void update({ browsing: { mobileUserAgent: e.target.value } })
-              }
-              spellCheck={false}
-              className="w-full rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-sunken)] px-2 py-1 font-mono text-xs text-[var(--fg)] outline-none focus:ring-2 focus:ring-[var(--accent)] focus:border-transparent"
-            />
-          </div>
+          <MobileUaField
+            value={settings.browsing.mobileUserAgent}
+            onCommit={(mobileUserAgent) => void update({ browsing: { mobileUserAgent } })}
+            onReset={() => void update({ browsing: { mobileUserAgent: DEFAULTS.browsing.mobileUserAgent } })}
+          />
         </Section>
 
         {/* ── 7. Search ────────────────────────────────────────── */}
@@ -708,6 +752,68 @@ function ResetIcon({
   );
 }
 
+function MobileUaField({
+  value,
+  onCommit,
+  onReset,
+}: {
+  value: string;
+  onCommit: (ua: string) => void;
+  onReset: () => void;
+}): ReactElement {
+  const [edit, setEdit] = useState({ committed: value, draft: value });
+  const draft = edit.committed === value ? edit.draft : value;
+
+  const commit = (): void => {
+    const trimmed = draft.trim();
+    if (trimmed === '') {
+      setEdit({ committed: value, draft: value });
+      return;
+    }
+    if (trimmed !== value) {
+      setEdit({ committed: trimmed, draft: trimmed });
+      onCommit(trimmed);
+    } else {
+      setEdit({ committed: value, draft: value });
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-2">
+        <label className="text-xs font-medium text-[var(--fg-muted)]">Mobile user agent</label>
+        <ResetIcon
+          show={value !== DEFAULTS.browsing.mobileUserAgent}
+          onClick={() => {
+            setEdit({ committed: DEFAULTS.browsing.mobileUserAgent, draft: DEFAULTS.browsing.mobileUserAgent });
+            onReset();
+          }}
+          testId="reset-browsing-mobile-ua"
+        />
+      </div>
+      <input
+        type="text"
+        data-testid="settings-browsing-mobile-ua"
+        value={draft}
+        onChange={(e) => setEdit({ committed: value, draft: e.target.value })}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            commit();
+            e.currentTarget.blur();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setEdit({ committed: value, draft: value });
+          }
+        }}
+        spellCheck={false}
+        className="w-full rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-sunken)] px-2 py-1 font-mono text-xs text-[var(--fg)] outline-none focus:ring-2 focus:ring-[var(--accent)] focus:border-transparent"
+      />
+    </div>
+  );
+}
+
 interface SearchEngineEditorProps {
   engines: SearchEngine[];
   onAdd: (engine: SearchEngine) => void;
@@ -720,7 +826,10 @@ function SearchEngineEditor({ engines, onAdd, onDelete }: SearchEngineEditorProp
   const [urlTemplate, setUrlTemplate] = useState('');
 
   const trimmedTemplate = urlTemplate.trim();
-  const valid = name.trim() !== '' && trimmedTemplate.includes('{query}');
+  const valid =
+    name.trim() !== '' &&
+    /^https?:\/\//i.test(trimmedTemplate) &&
+    trimmedTemplate.includes('{query}');
 
   const submit = (): void => {
     if (!valid) return;
@@ -796,7 +905,9 @@ function SearchEngineEditor({ engines, onAdd, onDelete }: SearchEngineEditorProp
               spellCheck={false}
               className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-elevated)] px-2 py-1 font-mono text-xs text-[var(--fg)] outline-none focus:ring-2 focus:ring-[var(--accent)] focus:border-transparent"
             />
-            <span className="text-xs text-[var(--fg-muted)]">Must contain {'{query}'}</span>
+            <span className="text-xs text-[var(--fg-muted)]">
+              Must start with http(s):// and contain {'{query}'}
+            </span>
           </div>
           <div className="flex justify-end gap-2">
             <button

@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { isPermissionAllowed } from '../../src/main/permissions';
 import { decideWindowOpen, popupSizeFromFeatures } from '../../src/main/window-open';
 import { classifyDownload, sanitizeFilename, uniqueFilename } from '../../src/main/downloads-naming';
@@ -7,6 +9,7 @@ import { mobileZoomMetrics } from '../../src/main/mobile-zoom';
 import { pickTabsToDiscard, type DiscardCandidate } from '../../src/main/tab-discard';
 import { effectiveMuted } from '../../src/main/audio';
 import { isFragmentOnlyChange, storableFavicon, MAX_DATA_FAVICON } from '../../src/main/history-filter';
+import { measureStorage } from '../../src/main/storage';
 
 describe('isPermissionAllowed', () => {
   it('allows only the harmless allowlist', () => {
@@ -133,5 +136,33 @@ describe('history filters', () => {
     expect(storableFavicon('data:image/png;base64,' + 'A'.repeat(MAX_DATA_FAVICON))).toBeNull();
     expect(storableFavicon('data:image/png;base64,AAAA')).toBe('data:image/png;base64,AAAA');
     expect(storableFavicon(null)).toBeNull();
+  });
+});
+
+describe('measureStorage (single-pass)', () => {
+  it('sums Cache, Code Cache, Service Worker, and other files accurately', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sb-storage-'));
+    try {
+      mkdirSync(join(dir, 'Cache', 'nested'), { recursive: true });
+      mkdirSync(join(dir, 'Code Cache'), { recursive: true });
+      mkdirSync(join(dir, 'Service Worker'), { recursive: true });
+      mkdirSync(join(dir, 'IndexedDB'), { recursive: true });
+      writeFileSync(join(dir, 'Cache', 'nested', 'a.bin'), Buffer.alloc(100));
+      writeFileSync(join(dir, 'Code Cache', 'b.bin'), Buffer.alloc(200));
+      writeFileSync(join(dir, 'Service Worker', 'c.bin'), Buffer.alloc(300));
+      writeFileSync(join(dir, 'IndexedDB', 'd.bin'), Buffer.alloc(50));
+      writeFileSync(join(dir, 'Cookies'), Buffer.alloc(25));
+
+      const usage = await measureStorage(dir);
+      expect(usage).toEqual({
+        httpCache: 100,
+        codeCache: 200,
+        serviceWorker: 300,
+        other: 75,
+        total: 675,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

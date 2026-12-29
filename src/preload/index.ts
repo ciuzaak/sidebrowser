@@ -8,8 +8,8 @@ import type {
 const api = {
   openPdf: (): Promise<void> => ipcRenderer.invoke(IpcChannels.pdfOpen, {}),
   // Tab management
-  createTab: (url?: string): Promise<Tab> =>
-    ipcRenderer.invoke(IpcChannels.tabCreate, { url }),
+  createTab: (url?: string, opts?: { activate?: boolean }): Promise<Tab> =>
+    ipcRenderer.invoke(IpcChannels.tabCreate, { url, ...(opts?.activate !== undefined ? { activate: opts.activate } : {}) }),
   closeTab: (id: string): Promise<void> =>
     ipcRenderer.invoke(IpcChannels.tabClose, { id }),
   activateTab: (id: string): Promise<void> =>
@@ -91,6 +91,8 @@ const api = {
   closeWindow: (): void => {
     ipcRenderer.send(IpcChannels.windowClose, {});
   },
+  newWindow: (url?: string): Promise<void> =>
+    ipcRenderer.invoke(IpcChannels.windowNew, { ...(url !== undefined ? { url } : {}) }),
 
   /** Subscribe to single-tab updates. Returns an unsubscribe. */
   onTabUpdated: (listener: (tab: Tab) => void): (() => void) => {

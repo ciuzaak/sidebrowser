@@ -43,12 +43,16 @@ import type { ShortcutAction } from '@shared/ipc-contract';
 export interface ShortcutDeps {
   /** Ctrl+O — select and open a local PDF in a new tab. */
   onOpenPdf: () => void;
+  /** Ctrl+N — open a new sidebrowser window in the same process. */
+  onNewWindow: () => void;
   /** Ctrl+T — opens a new blank tab. */
   onNewTab: () => void;
   /** Ctrl+W — closes the active tab (ViewManager auto-seeds a blank when empty). */
   onCloseActiveTab: () => void;
   /** Ctrl+R / F5 — reloads the active tab. */
   onReloadActive: () => void;
+  /** Ctrl+Shift+R — reloads the active tab bypassing cache. */
+  onHardReloadActive?: () => void;
   /** Alt+Left — back in the active tab's navigation history. */
   onGoBack: () => void;
   /** Alt+Right — forward in the active tab's navigation history. */
@@ -92,6 +96,8 @@ export function buildShortcutMenuTemplate(deps: ShortcutDeps): MenuItemConstruct
     { label: 'Reopen Closed Tab', accelerator: 'CmdOrCtrl+Shift+T', click: () => deps.onReopenClosedTab() },
     { label: 'Toggle DevTools',   accelerator: 'F12',           click: () => deps.onToggleDevTools() },
     { label: 'Open PDF',          accelerator: 'CmdOrCtrl+O',   click: () => deps.onOpenPdf() },
+    { label: 'New Window',        accelerator: 'CmdOrCtrl+N',   click: () => deps.onNewWindow() },
+    { label: 'Hard Reload',       accelerator: 'CmdOrCtrl+Shift+R', click: () => (deps.onHardReloadActive ? deps.onHardReloadActive() : deps.onReloadActive()) },
   ];
 
   return [

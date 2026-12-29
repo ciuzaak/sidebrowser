@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
+import { create } from 'zustand';
 import type { ThemeChoice } from '@shared/types';
 
 export function resolveTheme(choice: ThemeChoice, systemIsDark: boolean): 'dark' | 'light' {
@@ -8,24 +9,52 @@ export function resolveTheme(choice: ThemeChoice, systemIsDark: boolean): 'dark'
 }
 
 /**
+ * Shared native-theme store: ensures a single IPC invoke + listener across
+ * App (`useTheme`) and any transient consumer (`FindBar`).
+ */
+interface NativeThemeState {
+  systemIsDark: boolean | null;
+  setSystemIsDark: (v: boolean) => void;
+}
+
+const useNativeThemeStore = create<NativeThemeState>((set) => ({
+  systemIsDark: null,
+  setSystemIsDark: (v) => set({ systemIsDark: v }),
+}));
+
+let subscribers = 0;
+let unsubIpc: (() => void) | null = null;
+let initialized = false;
+
+/**
  * Subscribe to the native theme without changing the app's resolved theme.
  * PDF controls may follow the system independently of the app theme.
  */
 export function useSystemDark(): boolean | null {
-  // null = not yet resolved from OS. Avoids FOUC on dark-OS systems where
-  // the initial default of `false` would briefly paint light before the
-  // first IPC resolution.
-  const [systemIsDark, setSystemIsDark] = useState<boolean | null>(null);
+  const systemIsDark = useNativeThemeStore((s) => s.systemIsDark);
 
   useEffect(() => {
-    let unsub: (() => void) | undefined;
-    void window.sidebrowser
-      .getNativeTheme()
-      .then((v) => setSystemIsDark(v.shouldUseDarkColors));
-    unsub = window.sidebrowser.onNativeThemeUpdated((v) => {
-      setSystemIsDark(v.shouldUseDarkColors);
-    });
-    return () => { if (unsub) unsub(); };
+    subscribers += 1;
+    if (!initialized) {
+      initialized = true;
+      void window.sidebrowser
+        .getNativeTheme()
+        .then((v) => useNativeThemeStore.getState().setSystemIsDark(v.shouldUseDarkColors))
+        .catch(() => {});
+    }
+    if (unsubIpc === null) {
+      unsubIpc = window.sidebrowser.onNativeThemeUpdated((v) => {
+        useNativeThemeStore.getState().setSystemIsDark(v.shouldUseDarkColors);
+      });
+    }
+    return () => {
+      subscribers = Math.max(0, subscribers - 1);
+      if (subscribers === 0 && unsubIpc !== null) {
+        unsubIpc();
+        unsubIpc = null;
+        initialized = false;
+      }
+    };
   }, []);
 
   return systemIsDark;

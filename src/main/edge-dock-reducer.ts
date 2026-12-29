@@ -1,25 +1,12 @@
 /**
- * edge-dock-reducer.ts — Pure state machine for the M5 edge-dock feature.
+ * edge-dock-reducer.ts — Pure state machine for the M5 edge-dock feature
+ * (extended with dual-monitor shared-edge fade hiding).
  *
- * Follows spec §5.1 state transition table. No Electron imports; zero side effects.
- * All side effects are described as EdgeDockEffect values; executed by edge-dock.ts (Task 5).
- *
- * Design decisions:
- *  - `dimmed: boolean` is tracked inside every state variant so WINDOW_MOVED and
- *    DISPLAY_CHANGED can broadcast "current dim value" without extra input.
- *  - DISPLAY_CHANGED carries `workArea: Rect` (always populated by the caller) and
- *    `offscreen: boolean`. When offscreen=true the reducer emits SNAP_TO_CENTER; the
- *    effect carries the workArea so the executor knows where to center without querying
- *    Electron. (Plan literal has `workArea: Rect | null`; we revise to always-Rect
- *    per the briefing's §5 design note — keeps SNAP_TO_CENTER self-contained.)
- *  - HIDING/REVEALING + WINDOW_MOVED → no-op (ignore programmatic animation moves).
- *  - REVEALING + MOUSE_LEAVE → no-op (spec §10: ignore events mid-animation).
- *  - REVEALING + ANIM_DONE → no effects (renderer already has up-to-date state from
- *    the REVEALING entry broadcast).
- *  - cfg.enabled=false disables docking; dim and display recovery remain active.
+ * No Electron imports; zero side effects. All side effects are described as
+ * EdgeDockEffect values and executed by edge-dock.ts.
  */
 
-import { canHideAtEdge, computeDockedSide } from './edge-geometry';
+import { computeDockedSide, computeHideMode, type DockHideMode } from './edge-geometry';
 
 // ---------------------------------------------------------------------------
 // Shared geometry type (Electron's Rectangle is structurally compatible)
@@ -38,9 +25,9 @@ export interface Rect {
 
 export type EdgeDockState =
   | { kind: 'DOCKED_NONE'; workArea: Rect | null; dimmed: boolean }
-  | { kind: 'DOCKED_LEFT' | 'DOCKED_RIGHT'; workArea: Rect; dimmed: boolean }
-  | { kind: 'HIDING' | 'REVEALING'; side: 'left' | 'right'; workArea: Rect; dimmed: boolean }
-  | { kind: 'HIDDEN_LEFT' | 'HIDDEN_RIGHT'; workArea: Rect; dimmed: boolean };
+  | { kind: 'DOCKED_LEFT' | 'DOCKED_RIGHT'; workArea: Rect; dimmed: boolean; mode?: DockHideMode }
+  | { kind: 'HIDING' | 'REVEALING'; side: 'left' | 'right'; workArea: Rect; dimmed: boolean; mode?: DockHideMode }
+  | { kind: 'HIDDEN_LEFT' | 'HIDDEN_RIGHT'; workArea: Rect; dimmed: boolean; mode?: DockHideMode };
 
 /** Stable initial value; bootstrap should dispatch WINDOW_MOVED immediately after to seed workArea. */
 export function initialState(): EdgeDockState {
@@ -75,6 +62,8 @@ export type EdgeDockEffect =
   | { type: 'CLEAR_DIM' }
   | { type: 'ANIM_HIDE'; side: 'left' | 'right'; targetX: number; ms: number }
   | { type: 'ANIM_REVEAL'; side: 'left' | 'right'; targetX: number; ms: number }
+  | { type: 'FADE_HIDE'; side: 'left' | 'right'; ms: number }
+  | { type: 'FADE_REVEAL'; side: 'left' | 'right'; ms: number }
   | { type: 'ANIM_CANCEL' }
   | { type: 'SNAP_TO_CENTER'; workArea: Rect; windowWidth: number }
   | { type: 'BROADCAST_STATE'; docked: 'left' | 'right' | null; hidden: boolean; dimmed: boolean };
@@ -89,6 +78,8 @@ export interface EdgeDockConfig {
   triggerStripPx: number;
   windowWidth: number;
   enabled: boolean;
+  /** When true, docking at a shared dual-monitor edge hides by fading in place. */
+  hideAtSharedEdge?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,6 +96,10 @@ function dockedKindFromSide(side: 'left' | 'right'): 'DOCKED_LEFT' | 'DOCKED_RIG
 
 function hiddenKindFromSide(side: 'left' | 'right'): 'HIDDEN_LEFT' | 'HIDDEN_RIGHT' {
   return side === 'left' ? 'HIDDEN_LEFT' : 'HIDDEN_RIGHT';
+}
+
+function modeOf(state: { mode?: DockHideMode }): DockHideMode {
+  return state.mode ?? 'slide';
 }
 
 /** targetX for ANIM_HIDE effect */
@@ -131,6 +126,24 @@ function broadcast(
   return { type: 'BROADCAST_STATE', docked, hidden, dimmed };
 }
 
+function hideEffect(side: 'left' | 'right', workArea: Rect, cfg: EdgeDockConfig, mode: DockHideMode): EdgeDockEffect {
+  return mode === 'fade'
+    ? { type: 'FADE_HIDE', side, ms: cfg.animationMs }
+    : { type: 'ANIM_HIDE', side, targetX: hideTargetX(side, workArea, cfg), ms: cfg.animationMs };
+}
+
+function revealEffect(
+  side: 'left' | 'right',
+  workArea: Rect,
+  cfg: EdgeDockConfig,
+  mode: DockHideMode,
+  ms = cfg.animationMs,
+): EdgeDockEffect {
+  return mode === 'fade'
+    ? { type: 'FADE_REVEAL', side, ms }
+    : { type: 'ANIM_REVEAL', side, targetX: revealTargetX(side, workArea, cfg), ms };
+}
+
 // ---------------------------------------------------------------------------
 // Reducer
 // ---------------------------------------------------------------------------
@@ -141,7 +154,10 @@ export function reduce(
   cfg: EdgeDockConfig,
 ): { nextState: EdgeDockState; effects: EdgeDockEffect[] } {
   if (event.type === 'CONFIG_CHANGED') {
-    if (cfg.enabled || state.kind === 'DOCKED_NONE') return { nextState: state, effects: [] };
+    if (state.kind === 'DOCKED_NONE') return { nextState: state, effects: [] };
+    const mode = modeOf(state);
+    const shouldRelease = !cfg.enabled || (mode === 'fade' && !cfg.hideAtSharedEdge);
+    if (!shouldRelease) return { nextState: state, effects: [] };
     const side = state.kind === 'HIDING' || state.kind === 'REVEALING'
       ? state.side : sideFromKind(state.kind);
     const effects: EdgeDockEffect[] = [
@@ -150,26 +166,20 @@ export function reduce(
       broadcast(null, false, false),
     ];
     if (state.kind !== 'DOCKED_LEFT' && state.kind !== 'DOCKED_RIGHT') {
-      effects.push({ type: 'ANIM_REVEAL', side, targetX: revealTargetX(side, state.workArea, cfg), ms: 0 });
+      effects.push(revealEffect(side, state.workArea, cfg, mode, 0));
     }
     return {
       nextState: { kind: 'DOCKED_NONE', workArea: state.workArea, dimmed: false },
       effects,
     };
   }
+
   // Edge-dock disabled: window-positioning behavior is off, but the dim
   // (mouse-leave / mouse-enter) feature is independent and must keep working.
-  // We forward MOUSE_LEAVE / MOUSE_ENTER to the regular DOCKED_NONE branches
-  // below; display recovery also remains active when docking is disabled.
   if (!cfg.enabled) {
     if (event.type !== 'MOUSE_LEAVE' && event.type !== 'MOUSE_ENTER' && event.type !== 'DISPLAY_CHANGED') {
       return { nextState: state, effects: [] };
     }
-    // If we somehow ended up not in DOCKED_NONE (e.g. user toggled enabled off
-    // while the window was hiding at the edge), force the state back so the
-    // DOCKED_NONE dim transitions apply cleanly. workArea is preserved from
-    // the prior dock state when available so future re-enable + WINDOW_MOVED
-    // events can re-classify cleanly.
     if (state.kind !== 'DOCKED_NONE') {
       const wa = 'workArea' in state ? state.workArea : null;
       state = { kind: 'DOCKED_NONE', workArea: wa, dimmed: state.dimmed };
@@ -195,16 +205,18 @@ export function reduce(
       if (kind === 'DOCKED_LEFT' || kind === 'DOCKED_RIGHT') {
         const side = sideFromKind(kind);
         const workArea = state.workArea;
+        const mode = modeOf(state);
         const nextState: EdgeDockState = {
           kind: 'HIDING',
           side,
           workArea,
           dimmed: true,
+          ...(mode === 'fade' ? { mode } : {}),
         };
         const effects: EdgeDockEffect[] = [
           { type: 'APPLY_DIM' },
           broadcast(side, false, true),
-          { type: 'ANIM_HIDE', side, targetX: hideTargetX(side, workArea, cfg), ms: cfg.animationMs },
+          hideEffect(side, workArea, cfg, mode),
         ];
         return { nextState, effects };
       }
@@ -245,16 +257,18 @@ export function reduce(
 
       if (kind === 'HIDING') {
         const { side, workArea } = state;
+        const mode = modeOf(state);
         const nextState: EdgeDockState = {
           kind: 'REVEALING',
           side,
           workArea,
           dimmed: false,
+          ...(mode === 'fade' ? { mode } : {}),
         };
         const effects: EdgeDockEffect[] = [
           { type: 'ANIM_CANCEL' },
           { type: 'CLEAR_DIM' },
-          { type: 'ANIM_REVEAL', side, targetX: revealTargetX(side, workArea, cfg), ms: cfg.animationMs },
+          revealEffect(side, workArea, cfg, mode),
           broadcast(side, false, false),
         ];
         return { nextState, effects };
@@ -263,15 +277,17 @@ export function reduce(
       if (kind === 'HIDDEN_LEFT' || kind === 'HIDDEN_RIGHT') {
         const side = sideFromKind(kind);
         const { workArea } = state;
+        const mode = modeOf(state);
         const nextState: EdgeDockState = {
           kind: 'REVEALING',
           side,
           workArea,
           dimmed: false,
+          ...(mode === 'fade' ? { mode } : {}),
         };
         const effects: EdgeDockEffect[] = [
           { type: 'CLEAR_DIM' },
-          { type: 'ANIM_REVEAL', side, targetX: revealTargetX(side, workArea, cfg), ms: cfg.animationMs },
+          revealEffect(side, workArea, cfg, mode),
           broadcast(side, false, false),
         ];
         return { nextState, effects };
@@ -289,10 +305,12 @@ export function reduce(
     case 'ANIM_DONE': {
       if (kind === 'HIDING') {
         const { side, workArea, dimmed } = state;
+        const mode = modeOf(state);
         const nextState: EdgeDockState = {
           kind: hiddenKindFromSide(side),
           workArea,
-          dimmed, // true — APPLY_DIM was emitted on MOUSE_LEAVE that started HIDING
+          dimmed,
+          ...(mode === 'fade' ? { mode } : {}),
         };
         return {
           nextState,
@@ -302,10 +320,12 @@ export function reduce(
 
       if (kind === 'REVEALING') {
         const { side, workArea, dimmed } = state;
+        const mode = modeOf(state);
         const nextState: EdgeDockState = {
           kind: dockedKindFromSide(side),
           workArea,
           dimmed,
+          ...(mode === 'fade' ? { mode } : {}),
         };
         // No effects: renderer already has correct state from REVEALING entry broadcast.
         return { nextState, effects: [] };
@@ -319,16 +339,23 @@ export function reduce(
     case 'WINDOW_MOVED': {
       const { bounds, workArea: newWorkArea } = event;
 
-      // Ignore programmatic animation moves and the deliberately offscreen hidden position.
+      // Ignore programmatic animation moves and the deliberately offscreen/hidden position.
       if (kind === 'HIDING' || kind === 'REVEALING' || kind === 'HIDDEN_LEFT' || kind === 'HIDDEN_RIGHT') {
         return { nextState: state, effects: [] };
       }
 
-      let newSide = computeDockedSide(bounds, newWorkArea, cfg.edgeThresholdPx);
-      if (newSide && event.displayBounds &&
-          !canHideAtEdge(bounds, newWorkArea, newSide, cfg.triggerStripPx, event.displayBounds)) {
-        newSide = null;
-      }
+      const rawSide = computeDockedSide(bounds, newWorkArea, cfg.edgeThresholdPx);
+      const mode = rawSide
+        ? computeHideMode(
+            bounds,
+            newWorkArea,
+            rawSide,
+            cfg.triggerStripPx,
+            event.displayBounds,
+            Boolean(cfg.hideAtSharedEdge),
+          )
+        : null;
+      const newSide = mode === null ? null : rawSide;
       const { dimmed } = state;
 
       if (kind === 'DOCKED_NONE') {
@@ -342,6 +369,7 @@ export function reduce(
           kind: dockedKindFromSide(newSide),
           workArea: newWorkArea,
           dimmed,
+          ...(mode === 'fade' ? { mode } : {}),
         };
         return {
           nextState,
@@ -362,8 +390,13 @@ export function reduce(
         }
 
         if (newSide === currentSide) {
-          // Same side — update workArea silently (idempotent, e.g. taskbar resize)
-          const nextState: EdgeDockState = { ...state, workArea: newWorkArea };
+          // Same side — update workArea / hide mode silently
+          const nextState: EdgeDockState = {
+            kind,
+            workArea: newWorkArea,
+            dimmed,
+            ...(mode === 'fade' ? { mode } : {}),
+          };
           return { nextState, effects: [] };
         }
 
@@ -372,6 +405,7 @@ export function reduce(
           kind: dockedKindFromSide(newSide),
           workArea: newWorkArea,
           dimmed,
+          ...(mode === 'fade' ? { mode } : {}),
         };
         return {
           nextState,
@@ -387,6 +421,16 @@ export function reduce(
       const { workArea, offscreen } = event;
 
       const effects: EdgeDockEffect[] = [{ type: 'ANIM_CANCEL' }];
+
+      // If faded out at a shared seam, restore opacity + mouse interactivity immediately.
+      if (
+        (state.kind === 'HIDING' || state.kind === 'REVEALING' || state.kind === 'HIDDEN_LEFT' || state.kind === 'HIDDEN_RIGHT') &&
+        modeOf(state) === 'fade'
+      ) {
+        const side = state.kind === 'HIDING' || state.kind === 'REVEALING'
+          ? state.side : sideFromKind(state.kind);
+        effects.push({ type: 'FADE_REVEAL', side, ms: 0 });
+      }
 
       if (state.dimmed) {
         effects.push({ type: 'CLEAR_DIM' });

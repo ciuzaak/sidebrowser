@@ -262,5 +262,17 @@ describe('SettingsStore — M16', () => {
       vi.useRealTimers();
     }
   });
+
+  it('normalizes stale out-of-range persisted values on startup', () => {
+    const stale = freshDefaults();
+    stale.dim.lightBrightness = 2.5;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (stale.window as any).preset = 'custom';
+    const store = new SettingsStore(createFakeBackend(stale));
+    expect(store.get().dim.lightBrightness).toBe(1);
+    expect(store.get().window.preset).toBe('iphone14pro');
+    expect(store.get().window.width).toBe(393);
+    expect(store.get().window.height).toBe(852);
+  });
 });
 

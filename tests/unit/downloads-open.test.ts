@@ -29,7 +29,7 @@ describe('download opening', () => {
     const { downloads, item, deps, id } = setup('report.PDF');
     item.emit('done', {}, 'completed');
     downloads.open(id);
-    expect(deps.openPdf).toHaveBeenCalledWith(join(process.cwd(), 'report.PDF'));
+    expect(deps.openPdf).toHaveBeenCalledWith(join(process.cwd(), 'report.PDF'), 1);
     expect(deps.openPath).not.toHaveBeenCalled();
   });
 

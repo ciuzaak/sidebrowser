@@ -100,6 +100,8 @@ export const IpcChannels = {
   /** R→M send (M17). Self-drawn window controls. */
   windowMinimize: 'window:minimize',
   windowClose: 'window:close',
+  /** R→M invoke. Open a new sidebrowser window in the same process. */
+  windowNew: 'window:new',
   /** R→M invoke (M17). Stop button in the address pill. */
   tabStop: 'tab:stop',
   /** R→M send (M17). TabDrawer overlay height; offsets the active view. */
@@ -151,8 +153,8 @@ export interface IpcContract {
     response: void;
   };
   [IpcChannels.tabCreate]: {
-    /** Optional initial URL; defaults to about:blank. */
-    request: { url?: string };
+    /** Optional initial URL (defaults to about:blank) and activation flag (defaults to true). */
+    request: { url?: string; activate?: boolean };
     response: Tab;
   };
   [IpcChannels.tabClose]: {
@@ -306,6 +308,10 @@ export interface IpcContract {
   };
   [IpcChannels.windowClose]: {
     request: Record<string, never>;
+    response: void;
+  };
+  [IpcChannels.windowNew]: {
+    request: { url?: string };
     response: void;
   };
   [IpcChannels.viewSetTopInset]: {

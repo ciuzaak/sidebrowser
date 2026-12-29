@@ -75,17 +75,21 @@ export const AddressSuggestions = forwardRef<AddressSuggestionsHandle, Props>(
     // here too if the dropdown happens to be open at the time).
     useEffect(() => {
       if (!open) return;
+      let cancelled = false;
       const off = window.sidebrowser.onHistoryChanged(() => {
         void window.sidebrowser
           .historySuggest(query)
           .then((next) => {
-            setItems(next.slice(0, SUGGEST_DROPDOWN_MAX));
+            if (!cancelled) setItems(next.slice(0, SUGGEST_DROPDOWN_MAX));
           })
           .catch((err: unknown) => {
             console.error('[sidebrowser] AddressSuggestions historySuggest failed', err);
           });
       });
-      return off;
+      return () => {
+        cancelled = true;
+        off();
+      };
     }, [open, query]);
 
     useEffect(() => {

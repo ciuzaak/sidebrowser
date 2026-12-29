@@ -5,6 +5,12 @@ export interface CursorWatcherDeps {
   getCursorPoint: () => { x: number; y: number };
   getWindowBounds: () => { x: number; y: number; width: number; height: number } | null;
   settings: MouseLeaveSettings;
+  /**
+   * Optional hover-dwell delay (ms) before emitting `enter` after a `leave`.
+   * Used for dual-monitor shared-edge fade hiding so quick cross-screen cursor
+   * sweeps don't accidentally reveal the hidden window.
+   */
+  getEnterDelayMs?: () => number;
   /** Poll interval in ms. Default 50. */
   pollMs?: number;
 }
@@ -12,7 +18,8 @@ export interface CursorWatcherDeps {
 export class CursorWatcher {
   private interval: NodeJS.Timeout | null = null;
   private leaveTimer: NodeJS.Timeout | null = null;
-  /** Last known state: true = cursor was inside the window. */
+  private enterTimer: NodeJS.Timeout | null = null;
+  /** Last known state: true = cursor was inside the window / hit strip. */
   private isInside = true;
   /** True once a leave has been emitted to listeners (guards against double-emit and spurious enter). */
   private leaveEmitted = false;
@@ -28,7 +35,7 @@ export class CursorWatcher {
     this.interval = setInterval(() => this.tick(), pollMs);
   }
 
-  /** Stop polling and cancel any pending leave timer. Does NOT emit events. */
+  /** Stop polling and cancel any pending leave/enter timers. Does NOT emit events. */
   stop(): void {
     if (this.interval) {
       clearInterval(this.interval);
@@ -37,6 +44,10 @@ export class CursorWatcher {
     if (this.leaveTimer) {
       clearTimeout(this.leaveTimer);
       this.leaveTimer = null;
+    }
+    if (this.enterTimer) {
+      clearTimeout(this.enterTimer);
+      this.enterTimer = null;
     }
   }
 
@@ -55,10 +66,6 @@ export class CursorWatcher {
   /**
    * Update the leave delay. Any in-flight leaveTimer keeps the old delay
    * (we don't reschedule mid-debounce); the next fresh leave uses the new value.
-   *
-   * The `deps.settings` reference is replaced (not mutated in place), so callers
-   * that hold onto the original `MouseLeaveSettings` object — e.g. SettingsStore's
-   * section pointer — won't be inadvertently modified.
    */
   setDelayMs(ms: number): void {
     this.deps.settings = { ...this.deps.settings, delayMs: ms };
@@ -68,13 +75,29 @@ export class CursorWatcher {
    * Test / E2E hook: directly emit leave, bypassing the tick state machine.
    * Only called externally when SIDEBROWSER_E2E=1.
    */
-  emitLeaveNow(): void { this.fireLeave(); }
+  emitLeaveNow(): void {
+    if (this.enterTimer) {
+      clearTimeout(this.enterTimer);
+      this.enterTimer = null;
+    }
+    this.fireLeave();
+  }
 
   /**
    * Test / E2E hook: directly emit enter, bypassing the tick state machine.
    * Only called externally when SIDEBROWSER_E2E=1.
    */
-  emitEnterNow(): void { this.fireEnter(); }
+  emitEnterNow(): void {
+    if (this.leaveTimer) {
+      clearTimeout(this.leaveTimer);
+      this.leaveTimer = null;
+    }
+    if (this.enterTimer) {
+      clearTimeout(this.enterTimer);
+      this.enterTimer = null;
+    }
+    this.fireEnter();
+  }
 
   // ── Private ──────────────────────────────────────────────────────────────
 
@@ -89,15 +112,21 @@ export class CursorWatcher {
     this.isInside = nowInside;
 
     if (wasInside && !nowInside) {
-      // Edge: inside → outside. Start the debounce timer.
-      // (Any previously scheduled timer shouldn't exist here, but clear for safety.)
-      if (this.leaveTimer) {
-        clearTimeout(this.leaveTimer);
+      // Edge: inside → outside.
+      if (this.enterTimer) {
+        // Cursor swept out of the hover-dwell strip before dwell elapsed — cancel reveal.
+        clearTimeout(this.enterTimer);
+        this.enterTimer = null;
       }
-      this.leaveTimer = setTimeout(() => {
-        this.leaveTimer = null;
-        this.fireLeave();
-      }, this.deps.settings.delayMs);
+      if (!this.leaveEmitted) {
+        if (this.leaveTimer) {
+          clearTimeout(this.leaveTimer);
+        }
+        this.leaveTimer = setTimeout(() => {
+          this.leaveTimer = null;
+          this.fireLeave();
+        }, this.deps.settings.delayMs);
+      }
     } else if (!wasInside && nowInside) {
       // Edge: outside → inside.
       if (this.leaveTimer) {
@@ -105,8 +134,16 @@ export class CursorWatcher {
         clearTimeout(this.leaveTimer);
         this.leaveTimer = null;
       } else if (this.leaveEmitted) {
-        // Leave was already emitted — now cursor is back, emit enter.
-        this.fireEnter();
+        // Leave was already emitted — now cursor is back, emit enter (optionally after dwell).
+        const enterDelayMs = Math.max(0, this.deps.getEnterDelayMs?.() ?? 0);
+        if (enterDelayMs === 0) {
+          this.fireEnter();
+        } else if (!this.enterTimer) {
+          this.enterTimer = setTimeout(() => {
+            this.enterTimer = null;
+            this.fireEnter();
+          }, enterDelayMs);
+        }
       }
     }
   }

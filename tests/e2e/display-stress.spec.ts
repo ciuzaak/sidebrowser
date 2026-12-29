@@ -87,7 +87,7 @@ async function getPrimaryWorkArea(
   return app.evaluate(async ({ screen }) => screen.getPrimaryDisplay().workArea);
 }
 
-test('display-stress: shared edge stays visible; outer edge hides, persists and disables cleanly', async () => {
+test('display-stress: shared edge fades in place (or stays visible when disabled); outer edge hides, persists and disables cleanly', async () => {
   const userDataDir = mkdtempSync(join(tmpdir(), 'sidebrowser-multi-display-'));
   try {
     const app = await electron.launch({
@@ -108,12 +108,33 @@ test('display-stress: shared edge stays visible; outer edge hides, persists and 
           { ...display, id: display.id + 1, bounds: neighbor, workArea: neighbor },
         ];
       });
+      await app.evaluate(() => {
+        const h = (globalThis as unknown as { __sidebrowserTestHooks: {
+          updateSettings: (p: unknown) => unknown;
+        } }).__sidebrowserTestHooks;
+        h.updateSettings({ edgeDock: { animationMs: 0 } });
+      });
       const bounds = { x: workArea.x, y: workArea.y + 40, width: 393, height: Math.min(600, workArea.height - 80) };
       await setWindowBounds(app, { ...bounds, x: workArea.x - 100 });
       await emitWindowMoved(app);
       await emitDisplayChanged(app);
       expect((await getWindowBounds(app)).x).toBe(workArea.x - 100);
       await setWindowBounds(app, bounds);
+      await emitWindowMoved(app);
+      await fireLeaveNow(app);
+      // Default hideAtSharedEdge=true: fades in place (HIDDEN_LEFT) without moving onto neighbor display.
+      expect((await getState(app)).kind).toBe('HIDDEN_LEFT');
+      expect((await getWindowBounds(app)).x).toBe(workArea.x);
+
+      // Disabling hideAtSharedEdge reveals and keeps shared edge visible (dim-only).
+      await app.evaluate(() => {
+        const h = (globalThis as unknown as { __sidebrowserTestHooks: {
+          updateSettings: (p: unknown) => unknown;
+        } }).__sidebrowserTestHooks;
+        h.updateSettings({ edgeDock: { hideAtSharedEdge: false } });
+      });
+      await expect.poll(async () => (await getState(app)).kind).toBe('DOCKED_NONE');
+      await callHook(app, 'fireEnterNow');
       await emitWindowMoved(app);
       await fireLeaveNow(app);
       expect((await getState(app)).kind).toBe('DOCKED_NONE');

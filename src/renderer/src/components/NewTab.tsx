@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactElement, type MouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement, type MouseEvent } from 'react';
 import { FolderOpen, X } from 'lucide-react';
 import type { HistoryEntry, TopSite } from '@shared/types';
 import appIconUrl from '@resources/newtab-icon.png';
@@ -7,6 +7,7 @@ import { Favicon } from './Favicon';
 
 const NEWTAB_RECENT_LIMIT = 12;
 const NEWTAB_TOP_SITES_LIMIT = 8;
+const CLEAR_CONFIRM_MS = 4000;
 
 function greetingFor(hour: number): string {
   if (hour >= 5 && hour < 12) return 'Good morning';
@@ -19,6 +20,8 @@ export function NewTab(): ReactElement {
   const tab = useActiveTab();
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [sites, setSites] = useState<TopSite[]>([]);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const confirmTimerRef = useRef<number | null>(null);
   // Computed once at mount — page is short-lived; we don't redraw on tick.
   const greeting = useMemo(() => greetingFor(new Date().getHours()), []);
 
@@ -36,12 +39,37 @@ export function NewTab(): ReactElement {
     };
     load();
     const off = window.sidebrowser.onHistoryChanged(load);
-    return () => { cancelled = true; off(); };
+    return () => {
+      cancelled = true;
+      off();
+      if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+    };
   }, []);
 
   const navigate = (url: string): void => {
     if (!tab) return;
     void window.sidebrowser.navigate(tab.id, url);
+  };
+
+  const openFromPointer = (ev: MouseEvent, url: string): void => {
+    if (ev.button === 1) {
+      ev.preventDefault();
+      void window.sidebrowser.createTab(url, { activate: false });
+      return;
+    }
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    if (ev.ctrlKey || ev.metaKey) {
+      void window.sidebrowser.createTab(url, { activate: false });
+    } else {
+      navigate(url);
+    }
+  };
+
+  const openFromKeyboard = (ev: KeyboardEvent, url: string): void => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    ev.preventDefault();
+    navigate(url);
   };
 
   const remove = (e: MouseEvent, url: string): void => {
@@ -53,6 +81,16 @@ export function NewTab(): ReactElement {
   };
 
   const clearAll = (): void => {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      confirmTimerRef.current = window.setTimeout(() => setConfirmClear(false), CLEAR_CONFIRM_MS);
+      return;
+    }
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirmClear(false);
     window.sidebrowser.historyClear();
     // Optimistic — main will broadcast history:changed which re-loads anyway.
     setEntries([]);
@@ -100,7 +138,8 @@ export function NewTab(): ReactElement {
                   type="button"
                   data-testid="newtab-topsite"
                   title={site.origin}
-                  onMouseDown={(ev) => { ev.preventDefault(); navigate(`${site.origin}/`); }}
+                  onMouseDown={(ev) => openFromPointer(ev, `${site.origin}/`)}
+                  onKeyDown={(ev) => openFromKeyboard(ev, `${site.origin}/`)}
                   className="group flex w-full flex-col items-center gap-1 rounded-[var(--radius-md)] p-1 hover:bg-[var(--accent-tint)]"
                 >
                   <span className="flex size-10 items-center justify-center rounded-[var(--radius-lg)] bg-[var(--surface-elevated)] shadow-[var(--shadow-card)]">
@@ -125,9 +164,14 @@ export function NewTab(): ReactElement {
             type="button"
             data-testid="newtab-clear"
             onClick={clearAll}
-            className="rounded-[var(--radius-sm)] px-2 py-1 text-xs text-[var(--fg-muted)] hover:bg-[var(--accent-tint)] hover:text-[var(--fg)]"
+            className={
+              'rounded-[var(--radius-sm)] px-2 py-1 text-xs transition-colors ' +
+              (confirmClear
+                ? 'bg-[var(--danger)] text-[var(--danger-fg)]'
+                : 'text-[var(--fg-muted)] hover:bg-[var(--accent-tint)] hover:text-[var(--fg)]')
+            }
           >
-            Clear
+            {confirmClear ? 'Confirm clear' : 'Clear'}
           </button>
         )}
       </div>
@@ -144,8 +188,10 @@ export function NewTab(): ReactElement {
           {entries.map((e) => (
             <li
               key={e.url}
-              className="group flex cursor-pointer items-center gap-2.5 rounded-[var(--radius-md)] p-2 hover:bg-[var(--accent-tint)]"
-              onMouseDown={(ev) => { ev.preventDefault(); navigate(e.url); }}
+              tabIndex={0}
+              className="group flex cursor-pointer items-center gap-2.5 rounded-[var(--radius-md)] p-2 hover:bg-[var(--accent-tint)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--accent)]"
+              onMouseDown={(ev) => openFromPointer(ev, e.url)}
+              onKeyDown={(ev) => openFromKeyboard(ev, e.url)}
               data-testid="newtab-item"
             >
               <Favicon src={e.favicon} />

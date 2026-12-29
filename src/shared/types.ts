@@ -103,12 +103,20 @@ export interface EdgeDockSettings {
   enabled: boolean;         // true
   animationMs: number;      // 200, 0 = instant
   triggerStripPx: number;   // 3, 1–10
+  /** Hide by fading in place when docked at a shared dual-monitor seam. */
+  hideAtSharedEdge: boolean; // true
+  /** Hover dwell ms before revealing at a shared monitor seam (prevents cross-screen misfires). */
+  sharedEdgeDwellMs: number; // 200, 0–1000
 }
+
+export type SecondInstanceAction = 'focus' | 'new-window';
 
 export interface LifecycleSettings {
   restoreTabsOnLaunch: boolean;
   /** M16: unload tabs inactive this long (minutes); 0 = never. One of DISCARD_AFTER_OPTIONS. */
   discardAfterMin: number;
+  /** What launching a second sidebrowser instance should do. */
+  secondInstanceAction: SecondInstanceAction;
 }
 
 export interface BrowsingSettings {

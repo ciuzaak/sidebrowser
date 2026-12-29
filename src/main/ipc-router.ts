@@ -1,4 +1,12 @@
-import { ipcMain, type BrowserWindow, type IpcMainEvent } from 'electron';
+import {
+  ipcMain,
+  nativeTheme,
+  type BrowserWindow,
+  type IpcMainEvent,
+  type IpcMainInvokeEvent,
+  type WebContents,
+  type WebFrameMain,
+} from 'electron';
 import { IpcChannels, type IpcContract } from '@shared/ipc-contract';
 import type { ViewManager } from './view-manager';
 import type { SettingsStore } from './settings-store';
@@ -8,311 +16,215 @@ import type { DownloadsManager } from './downloads';
 import { getPersistentSession } from './session-manager';
 import { clearAllSiteData, clearCaches, measureStorage } from './storage';
 
+/** Per-window services resolved from the IPC sender's chrome WebContents. */
+export interface ManagedWindowTarget {
+  readonly window: BrowserWindow;
+  readonly viewManager: ViewManager;
+  readonly openPdf: () => Promise<void>;
+  readonly endCycle: () => void;
+}
+
+/** App-level multi-window host injected into registerIpcRouter. */
+export interface WindowRouterHost {
+  /**
+   * Returns the window target iff `sender` is a registered chrome window's
+   * main frame. Untrusted page frames and destroyed windows return null.
+   */
+  resolveChromeSender(
+    sender: WebContents,
+    senderFrame: WebFrameMain | null,
+  ): ManagedWindowTarget | null;
+  /** Open a new sidebrowser window in the same process. */
+  createWindow(url?: string): void;
+  /** All currently live windows. */
+  allWindows(): Iterable<ManagedWindowTarget>;
+  /** Broadcast an app-wide event to every live chrome window. */
+  broadcastToAll(channel: string, payload: unknown): void;
+}
+
 /**
- * Wires up all ipcMain handlers in one place.
+ * Wires up all ipcMain handlers once for the whole multi-window application.
  *
- * Idempotent: every handler registration is guarded with removeHandler so a
- * re-call (e.g. macOS `activate` recreating the window) does not throw. The
- * per-window ipcMain.on listener is released when its host window closes.
- *
- * Note: the `settings:changed` broadcast is NOT wired here — that lives in
- * `src/main/index.ts` because it fans out live-apply side effects (dim
- * restyle, watcher.setDelayMs, win.setBounds) alongside the renderer notify.
- * This router only handles request/response RPCs + fire-and-forget sends.
+ * Security & multi-window routing: every `ipcMain.handle` and `ipcMain.on`
+ * resolves `event.sender` + `event.senderFrame` via `host.resolveChromeSender`
+ * so page WebContentsViews can never invoke chrome IPC and each chrome window
+ * operates exclusively on its own ViewManager / BrowserWindow.
  */
 export function registerIpcRouter(
-  window: BrowserWindow,
-  viewManager: ViewManager,
+  host: WindowRouterHost,
   settingsStore: SettingsStore,
   historyStore: HistoryStore,
   downloads: DownloadsManager,
-  openPdf: () => Promise<void>,
-): void {
-  ipcMain.removeHandler(IpcChannels.pdfOpen);
-  ipcMain.handle(IpcChannels.pdfOpen, (event) => {
-    // Only our chrome may summon a native file picker; page frames cannot.
-    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return;
-    return openPdf();
+): () => void {
+  const resolve = (
+    event: IpcMainInvokeEvent | IpcMainEvent,
+  ): ManagedWindowTarget | null => host.resolveChromeSender(event.sender, event.senderFrame);
+
+  const handle = <C extends keyof IpcContract>(
+    channel: C,
+    fn: (target: ManagedWindowTarget, payload: IpcContract[C]['request']) => unknown,
+  ): void => {
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, (event, payload: IpcContract[C]['request']) => {
+      const target = resolve(event);
+      if (!target) return undefined;
+      return fn(target, payload);
+    });
+  };
+
+  const listeners: Array<[string, (e: IpcMainEvent, ...args: unknown[]) => void]> = [];
+  const on = <C extends keyof IpcContract>(
+    channel: C,
+    fn: (target: ManagedWindowTarget, payload: IpcContract[C]['request']) => void,
+  ): void => {
+    const wrapped = (event: IpcMainEvent, payload: IpcContract[C]['request']): void => {
+      const target = resolve(event);
+      if (!target) return;
+      fn(target, payload);
+    };
+    ipcMain.on(channel, wrapped);
+    listeners.push([channel, wrapped as (e: IpcMainEvent, ...args: unknown[]) => void]);
+  };
+
+  // PDF picker.
+  handle(IpcChannels.pdfOpen, (target) => target.openPdf());
+
+  // Multi-window creation.
+  handle(IpcChannels.windowNew, (_target, payload) => {
+    host.createWindow(payload?.url);
   });
+
   // Tab management.
-  ipcMain.removeHandler(IpcChannels.tabCreate);
-  ipcMain.handle(
-    IpcChannels.tabCreate,
-    (_event, payload: IpcContract[typeof IpcChannels.tabCreate]['request']) =>
-      viewManager.createTab(payload.url),
+  handle(IpcChannels.tabCreate, (target, payload) =>
+    target.viewManager.createTab(
+      payload?.url,
+      payload?.activate !== undefined ? { activate: payload.activate } : {},
+    ),
   );
-
-  ipcMain.removeHandler(IpcChannels.tabClose);
-  ipcMain.handle(
-    IpcChannels.tabClose,
-    (_event, payload: IpcContract[typeof IpcChannels.tabClose]['request']) => {
-      viewManager.closeTab(payload.id);
-    },
-  );
-
-  ipcMain.removeHandler(IpcChannels.tabActivate);
-  ipcMain.handle(
-    IpcChannels.tabActivate,
-    (_event, payload: IpcContract[typeof IpcChannels.tabActivate]['request']) => {
-      viewManager.activateTab(payload.id);
-    },
-  );
-
-  ipcMain.removeHandler(IpcChannels.tabsRequestSnapshot);
-  ipcMain.handle(
-    IpcChannels.tabsRequestSnapshot,
-    () => viewManager.snapshot(),
-  );
+  handle(IpcChannels.tabClose, (target, payload) => {
+    target.viewManager.closeTab(payload.id);
+  });
+  handle(IpcChannels.tabActivate, (target, payload) => {
+    target.viewManager.activateTab(payload.id);
+  });
+  handle(IpcChannels.tabsRequestSnapshot, (target) => target.viewManager.snapshot());
 
   // Per-tab navigation.
-  ipcMain.removeHandler(IpcChannels.tabNavigate);
-  ipcMain.handle(
-    IpcChannels.tabNavigate,
-    (_event, payload: IpcContract[typeof IpcChannels.tabNavigate]['request']) => {
-      viewManager.navigate(payload.id, payload.url);
-    },
-  );
-
-  ipcMain.removeHandler(IpcChannels.tabGoBack);
-  ipcMain.handle(
-    IpcChannels.tabGoBack,
-    (_event, payload: IpcContract[typeof IpcChannels.tabGoBack]['request']) => {
-      viewManager.goBack(payload.id);
-    },
-  );
-
-  ipcMain.removeHandler(IpcChannels.tabGoForward);
-  ipcMain.handle(
-    IpcChannels.tabGoForward,
-    (_event, payload: IpcContract[typeof IpcChannels.tabGoForward]['request']) => {
-      viewManager.goForward(payload.id);
-    },
-  );
-
-  ipcMain.removeHandler(IpcChannels.tabReload);
-  ipcMain.handle(
-    IpcChannels.tabReload,
-    (_event, payload: IpcContract[typeof IpcChannels.tabReload]['request']) => {
-      viewManager.reload(payload.id);
-    },
-  );
-
-  ipcMain.removeHandler(IpcChannels.tabSetMobile);
-  ipcMain.handle(
-    IpcChannels.tabSetMobile,
-    (_event, payload: IpcContract[typeof IpcChannels.tabSetMobile]['request']) => {
-      viewManager.setMobile(payload.id, payload.isMobile);
-    },
-  );
-
-  ipcMain.removeHandler(IpcChannels.tabStop);
-  ipcMain.handle(
-    IpcChannels.tabStop,
-    (_event, payload: IpcContract[typeof IpcChannels.tabStop]['request']) => {
-      viewManager.stop(payload.id);
-    },
-  );
-
-  // M17: Spotlight backdrop snapshot.
-  ipcMain.removeHandler(IpcChannels.viewCaptureActive);
-  ipcMain.handle(IpcChannels.viewCaptureActive, () => viewManager.captureActiveForBackdrop());
-
-  // M17: TabDrawer top inset + self-drawn window controls — fire-and-forget.
-  const onSetTopInset = (
-    _event: IpcMainEvent,
-    payload: IpcContract[typeof IpcChannels.viewSetTopInset]['request'],
-  ): void => {
-    viewManager.setTopInset(payload.px);
-  };
-  const onMinimize = (): void => {
-    if (!window.isDestroyed()) window.minimize();
-  };
-  const onClose = (): void => {
-    if (!window.isDestroyed()) window.close();
-  };
-  ipcMain.on(IpcChannels.viewSetTopInset, onSetTopInset);
-  // A chrome reload/crash skips TabDrawer's effect cleanup, and the remounted
-  // (closed) drawer reports nothing — reset the inset whenever chrome reloads.
-  window.webContents.on('did-start-loading', () => viewManager.setTopInset(0));
-  ipcMain.on(IpcChannels.windowMinimize, onMinimize);
-  ipcMain.on(IpcChannels.windowClose, onClose);
-  window.once('closed', () => {
-    ipcMain.removeListener(IpcChannels.viewSetTopInset, onSetTopInset);
-    ipcMain.removeListener(IpcChannels.windowMinimize, onMinimize);
-    ipcMain.removeListener(IpcChannels.windowClose, onClose);
+  handle(IpcChannels.tabNavigate, (target, payload) => {
+    target.viewManager.navigate(payload.id, payload.url);
+  });
+  handle(IpcChannels.tabGoBack, (target, payload) => {
+    target.viewManager.goBack(payload.id);
+  });
+  handle(IpcChannels.tabGoForward, (target, payload) => {
+    target.viewManager.goForward(payload.id);
+  });
+  handle(IpcChannels.tabReload, (target, payload) => {
+    target.viewManager.reload(payload.id);
+  });
+  handle(IpcChannels.tabSetMobile, (target, payload) => {
+    target.viewManager.setMobile(payload.id, payload.isMobile);
+  });
+  handle(IpcChannels.tabStop, (target, payload) => {
+    target.viewManager.stop(payload.id);
+  });
+  handle(IpcChannels.tabSetMuted, (target, payload) => {
+    target.viewManager.setMuted(payload.id, payload.muted);
   });
 
-  // M16: per-tab mute.
-  ipcMain.removeHandler(IpcChannels.tabSetMuted);
-  ipcMain.handle(
-    IpcChannels.tabSetMuted,
-    (_event, payload: IpcContract[typeof IpcChannels.tabSetMuted]['request']) => {
-      viewManager.setMuted(payload.id, payload.muted);
-    },
-  );
+  // M17: Spotlight backdrop snapshot + chrome layout + self-drawn window controls.
+  handle(IpcChannels.viewCaptureActive, (target) => target.viewManager.captureActiveForBackdrop());
+  on(IpcChannels.viewSetTopInset, (target, payload) => {
+    target.viewManager.setTopInset(payload.px);
+  });
+  on(IpcChannels.chromeSetHeight, (target, payload) => {
+    target.viewManager.setChromeHeight(payload.heightPx);
+  });
+  on(IpcChannels.viewSetSuppressed, (target, payload) => {
+    target.viewManager.setSuppressed(payload.suppressed);
+  });
+  on(IpcChannels.windowMinimize, (target) => {
+    if (!target.window.isDestroyed()) target.window.minimize();
+  });
+  on(IpcChannels.windowClose, (target) => {
+    if (!target.window.isDestroyed()) target.window.close();
+  });
+  on(IpcChannels.cycleEnd, (target) => {
+    target.endCycle();
+  });
 
-  // M16: find in page (active tab). Results come back via found-in-page →
-  // find:result (wired in index.ts per tab webContents).
-  ipcMain.removeHandler(IpcChannels.findStart);
-  ipcMain.handle(
-    IpcChannels.findStart,
-    (_event, payload: IpcContract[typeof IpcChannels.findStart]['request']) => {
-      const wc = viewManager.getActiveWebContents();
-      if (!wc || payload.text === '') return;
-      wc.findInPage(payload.text, { forward: payload.forward, findNext: payload.newSession });
-    },
-  );
-  const onFindStop = (): void => {
-    viewManager.getActiveWebContents()?.stopFindInPage('clearSelection');
-  };
+  // M16: find in page (active tab of the requesting window).
+  handle(IpcChannels.findStart, (target, payload) => {
+    const wc = target.viewManager.getActiveWebContents();
+    if (!wc || payload.text === '') return;
+    wc.findInPage(payload.text, { forward: payload.forward, findNext: payload.newSession });
+  });
+  on(IpcChannels.findStop, (target) => {
+    target.viewManager.getActiveWebContents()?.stopFindInPage('clearSelection');
+  });
 
-  // M16: downloads.
-  ipcMain.removeHandler(IpcChannels.downloadsList);
-  ipcMain.handle(IpcChannels.downloadsList, () => downloads.list());
-  const onDownloadsOpen = (_e: IpcMainEvent, p: { id: string }): void => downloads.open(p.id);
-  const onDownloadsShow = (_e: IpcMainEvent, p: { id: string }): void => downloads.showInFolder(p.id);
-  const onDownloadsCancel = (_e: IpcMainEvent, p: { id: string }): void => downloads.cancel(p.id);
-  const onDownloadsClear = (): void => downloads.clear();
+  // M16: downloads (app-wide shared session).
+  handle(IpcChannels.downloadsList, () => downloads.list());
+  on(IpcChannels.downloadsOpen, (_target, payload) => downloads.open(payload.id));
+  on(IpcChannels.downloadsShowInFolder, (_target, payload) => downloads.showInFolder(payload.id));
+  on(IpcChannels.downloadsCancel, (_target, payload) => downloads.cancel(payload.id));
+  on(IpcChannels.downloadsClear, () => downloads.clear());
 
   // M16: Settings → Storage.
-  ipcMain.removeHandler(IpcChannels.storageUsage);
-  ipcMain.handle(IpcChannels.storageUsage, () =>
+  handle(IpcChannels.storageUsage, () =>
     measureStorage(getPersistentSession().getStoragePath() ?? ''),
   );
-  ipcMain.removeHandler(IpcChannels.storageClearCache);
-  ipcMain.handle(IpcChannels.storageClearCache, () => clearCaches(getPersistentSession()));
-  ipcMain.removeHandler(IpcChannels.storageClearSiteData);
-  ipcMain.handle(IpcChannels.storageClearSiteData, async () => {
+  handle(IpcChannels.storageClearCache, () => clearCaches(getPersistentSession()));
+  handle(IpcChannels.storageClearSiteData, async () => {
     await clearAllSiteData(getPersistentSession());
-    // Live pages would otherwise keep (and re-set) the cleared session state.
-    viewManager.reloadAllLoaded();
+    // Live pages in every open window would otherwise keep cleared session state.
+    for (const target of host.allWindows()) {
+      target.viewManager.reloadAllLoaded();
+    }
   });
 
-  ipcMain.on(IpcChannels.findStop, onFindStop);
-  ipcMain.on(IpcChannels.downloadsOpen, onDownloadsOpen);
-  ipcMain.on(IpcChannels.downloadsShowInFolder, onDownloadsShow);
-  ipcMain.on(IpcChannels.downloadsCancel, onDownloadsCancel);
-  ipcMain.on(IpcChannels.downloadsClear, onDownloadsClear);
-  window.once('closed', () => {
-    ipcMain.removeListener(IpcChannels.findStop, onFindStop);
-    ipcMain.removeListener(IpcChannels.downloadsOpen, onDownloadsOpen);
-    ipcMain.removeListener(IpcChannels.downloadsShowInFolder, onDownloadsShow);
-    ipcMain.removeListener(IpcChannels.downloadsCancel, onDownloadsCancel);
-    ipcMain.removeListener(IpcChannels.downloadsClear, onDownloadsClear);
+  // Settings RPCs.
+  handle(IpcChannels.settingsGet, () => settingsStore.get());
+  handle(IpcChannels.settingsUpdate, (_target, payload) => settingsStore.update(payload));
+
+  // Native theme query.
+  handle(IpcChannels.nativeThemeGet, () => ({
+    shouldUseDarkColors: nativeTheme.shouldUseDarkColors,
+  }));
+
+  // History RPCs (shared across all windows).
+  handle(IpcChannels.historyRecent, (_target, payload) => historyStore.recent(payload.limit));
+  handle(IpcChannels.historySuggest, (_target, payload) => {
+    const q = payload.query.trim();
+    if (q === '') {
+      return recentEntries(historyStore.all(), SUGGEST_LIMIT).map((e) => ({
+        url: e.url,
+        title: e.title,
+        favicon: e.favicon,
+        tier: 0 as const,
+      }));
+    }
+    return rankSuggestions(historyStore.all(), q, Date.now());
   });
-
-  // Chrome layout — fire-and-forget. Scope listener to this window's lifetime.
-  const onChromeSetHeight = (
-    _event: IpcMainEvent,
-    payload: IpcContract[typeof IpcChannels.chromeSetHeight]['request'],
-  ): void => {
-    viewManager.setChromeHeight(payload.heightPx);
-  };
-  ipcMain.on(IpcChannels.chromeSetHeight, onChromeSetHeight);
-  window.once('closed', () => {
-    ipcMain.removeListener(IpcChannels.chromeSetHeight, onChromeSetHeight);
-  });
-
-  // Settings RPCs (M6 Task 8).
-  ipcMain.removeHandler(IpcChannels.settingsGet);
-  ipcMain.handle(IpcChannels.settingsGet, () => settingsStore.get());
-
-  ipcMain.removeHandler(IpcChannels.settingsUpdate);
-  ipcMain.handle(
-    IpcChannels.settingsUpdate,
-    (_event, payload: IpcContract[typeof IpcChannels.settingsUpdate]['request']) =>
-      settingsStore.update(payload),
+  handle(IpcChannels.historyTopSites, (_target, payload) =>
+    topSites(historyStore.all(), payload.limit, Date.now()),
   );
-
-  // view:set-suppressed — R→M send (fire-and-forget). Drives ViewManager
-  // suppression while the settings drawer is open.
-  const onViewSetSuppressed = (
-    _event: IpcMainEvent,
-    payload: IpcContract[typeof IpcChannels.viewSetSuppressed]['request'],
-  ): void => {
-    viewManager.setSuppressed(payload.suppressed);
-  };
-  ipcMain.on(IpcChannels.viewSetSuppressed, onViewSetSuppressed);
-  window.once('closed', () => {
-    ipcMain.removeListener(IpcChannels.viewSetSuppressed, onViewSetSuppressed);
-  });
-
-  // History RPCs (M12).
-  ipcMain.removeHandler(IpcChannels.historyRecent);
-  ipcMain.handle(
-    IpcChannels.historyRecent,
-    (_event, payload: IpcContract[typeof IpcChannels.historyRecent]['request']) =>
-      historyStore.recent(payload.limit),
-  );
-
-  ipcMain.removeHandler(IpcChannels.historySuggest);
-  ipcMain.handle(
-    IpcChannels.historySuggest,
-    (_event, payload: IpcContract[typeof IpcChannels.historySuggest]['request']) => {
-      const q = payload.query.trim();
-      if (q === '') {
-        // Empty query (focus but no input): return recent 8 as Suggestions
-        // with tier=0 just so the wire shape is uniform — UI doesn't render
-        // the tier marker.
-        return recentEntries(historyStore.all(), SUGGEST_LIMIT).map((e) => ({
-          url: e.url,
-          title: e.title,
-          favicon: e.favicon,
-          tier: 0 as const,
-        }));
-      }
-      return rankSuggestions(historyStore.all(), q, Date.now());
-    },
-  );
-
-  // M17: NewTab "Frequent" tiles.
-  ipcMain.removeHandler(IpcChannels.historyTopSites);
-  ipcMain.handle(
-    IpcChannels.historyTopSites,
-    (_event, payload: IpcContract[typeof IpcChannels.historyTopSites]['request']) =>
-      topSites(historyStore.all(), payload.limit, Date.now()),
-  );
-
-  // history:remove — fire-and-forget.
-  const onHistoryRemove = (
-    _event: IpcMainEvent,
-    payload: IpcContract[typeof IpcChannels.historyRemove]['request'],
-  ): void => {
+  on(IpcChannels.historyRemove, (_target, payload) => {
     historyStore.remove(payload.url);
-  };
-  ipcMain.on(IpcChannels.historyRemove, onHistoryRemove);
-  window.once('closed', () => {
-    ipcMain.removeListener(IpcChannels.historyRemove, onHistoryRemove);
   });
-
-  // history:clear — fire-and-forget. M14 NewTab Clear button. Same per-renderer
-  // trust model as history:remove above.
-  const onHistoryClear = (): void => {
+  on(IpcChannels.historyClear, () => {
     historyStore.clearAll();
-  };
-  ipcMain.on(IpcChannels.historyClear, onHistoryClear);
-  window.once('closed', () => {
-    ipcMain.removeListener(IpcChannels.historyClear, onHistoryClear);
   });
 
-  // history:changed — broadcast on store mutation. Throttling lives in
-  // HistoryStore (16 ms); this fan-out is naturally rate-limited.
+  // Broadcast history changes to every live chrome window.
   const offHistoryChanged = historyStore.onChanged(() => {
-    if (!window.isDestroyed()) {
-      window.webContents.send(IpcChannels.historyChanged, {});
-    }
+    host.broadcastToAll(IpcChannels.historyChanged, {});
   });
-  window.once('closed', () => { offHistoryChanged(); });
 
-  // Main → renderer broadcasts.
-  viewManager.onTabUpdated((tab) => {
-    if (!window.isDestroyed()) {
-      window.webContents.send(IpcChannels.tabUpdated, tab);
+  return () => {
+    offHistoryChanged();
+    for (const [ch, fn] of listeners) {
+      ipcMain.removeListener(ch, fn);
     }
-  });
-  viewManager.onSnapshot((snapshot) => {
-    if (!window.isDestroyed()) {
-      window.webContents.send(IpcChannels.tabsSnapshot, snapshot);
-    }
-  });
+  };
 }

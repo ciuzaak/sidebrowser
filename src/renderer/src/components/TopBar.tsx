@@ -167,9 +167,15 @@ export function TopBar({
         }
       >
         <PillButton
-          ariaLabel={isPdfUrl(url) ? 'PDF uses desktop mode' : tab?.isMobile ? 'Switch to desktop' : 'Switch to mobile'}
+          ariaLabel={
+            tab?.isPdf || isPdfUrl(url)
+              ? 'PDF uses desktop mode'
+              : tab?.isMobile
+                ? 'Switch to desktop'
+                : 'Switch to mobile'
+          }
           testId="topbar-ua-toggle"
-          disabled={disabled || isPdfUrl(url)}
+          disabled={disabled || Boolean(tab?.isPdf) || isPdfUrl(url)}
           active={tab?.isMobile}
           onClick={() => id && void window.sidebrowser.setMobile(id, !tab?.isMobile)}
         >

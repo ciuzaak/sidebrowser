@@ -122,7 +122,31 @@ export class SettingsStore {
   ) {
     this.writeDebounceMs = options.writeDebounceMs ?? 0;
     const persisted = backend.get();
-    this.settings = persisted ? fillMissingSections(persisted) : DEFAULTS;
+    if (persisted) {
+      const filled = fillMissingSections(persisted);
+      // Normalize stale/out-of-range disk values immediately on startup (e.g.
+      // legacy preset='custom' or lightBrightness > 1), while preserving valid
+      // persisted window dimensions when the preset did not need migration.
+      const clamped = clampSettings(filled, DEFAULTS);
+      const normalized = mergeSettingsPatch(DEFAULTS, clamped);
+      if (
+        persisted.window &&
+        persisted.window.preset === normalized.window.preset &&
+        typeof persisted.window.width === 'number' &&
+        Number.isFinite(persisted.window.width) &&
+        typeof persisted.window.height === 'number' &&
+        Number.isFinite(persisted.window.height)
+      ) {
+        normalized.window = {
+          ...normalized.window,
+          width: persisted.window.width,
+          height: persisted.window.height,
+        };
+      }
+      this.settings = normalized;
+    } else {
+      this.settings = DEFAULTS;
+    }
   }
 
   get(): Settings {

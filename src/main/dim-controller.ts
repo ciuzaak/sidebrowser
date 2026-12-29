@@ -1,7 +1,7 @@
 /**
- * DimController: idempotent apply/clear/retarget state machine for CSS dim effects.
- * CssTarget interface decouples from Electron so unit tests can use vi.fn() mocks.
- * Production code passes WebContents directly (structurally matches the interface).
+ * DimController: idempotent, race-safe apply/clear/retarget state machine for
+ * CSS dim effects. CssTarget interface decouples from Electron so unit tests
+ * can use vi.fn() mocks. Production code passes WebContents directly.
  */
 
 import type { DimSettings } from './settings';
@@ -14,6 +14,8 @@ export interface CssTarget {
 
 export class DimController {
   private state: { target: CssTarget; key: string } | null = null;
+  /** Monotonic generation counter to cancel stale async insertCSS completions. */
+  private generation = 0;
 
   async apply(target: CssTarget, dim: DimSettings): Promise<void> {
     const rule = buildFilterCSS(dim.effect, dim);
@@ -23,16 +25,34 @@ export class DimController {
     }
     // Idempotent: same target already applied — return early
     if (this.state && this.state.target === target) return;
-    // Different target (or no prior state): remove old CSS first
-    if (this.state) await this.state.target.removeInsertedCSS(this.state.key);
-    const key = await target.insertCSS(rule);
+
+    const gen = ++this.generation;
+    // Different target: remove old CSS first (avoid extra microtask when idle).
+    if (this.state) {
+      await this.removeCurrent();
+      if (gen !== this.generation) return;
+    }
+
+    let key: string;
+    try {
+      key = await target.insertCSS(rule);
+    } catch {
+      // Target may have been destroyed while awaiting insertCSS.
+      return;
+    }
+
+    // If clear() or a newer apply()/restyle() ran while insertCSS was in flight,
+    // immediately clean up the stale CSS instead of sticking the page dimmed.
+    if (gen !== this.generation) {
+      await safeRemove(target, key);
+      return;
+    }
     this.state = { target, key };
   }
 
   async clear(): Promise<void> {
-    if (!this.state) return;
-    await this.state.target.removeInsertedCSS(this.state.key);
-    this.state = null;
+    this.generation += 1;
+    await this.removeCurrent();
   }
 
   async retarget(newTarget: CssTarget, dim: DimSettings): Promise<void> {
@@ -50,12 +70,28 @@ export class DimController {
   async restyle(dim: DimSettings): Promise<void> {
     if (!this.state) return;
     const target = this.state.target;
-    await this.state.target.removeInsertedCSS(this.state.key);
-    this.state = null; // null out so apply() doesn't short-circuit
+    await this.removeCurrent();
     await this.apply(target, dim);
   }
 
   get isActive(): boolean {
     return this.state !== null;
+  }
+
+  private async removeCurrent(): Promise<void> {
+    const prev = this.state;
+    if (!prev) return;
+    // Clear state synchronously before awaiting so destroyed targets can never
+    // wedge the controller or trigger duplicate removals.
+    this.state = null;
+    await safeRemove(prev.target, prev.key);
+  }
+}
+
+async function safeRemove(target: CssTarget, key: string): Promise<void> {
+  try {
+    await target.removeInsertedCSS(key);
+  } catch {
+    // Target WebContents may already be destroyed or navigated away.
   }
 }

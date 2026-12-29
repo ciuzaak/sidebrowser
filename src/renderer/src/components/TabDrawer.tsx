@@ -1,4 +1,4 @@
-import { X, Plus, TriangleAlert, Volume2, VolumeX, type LucideIcon } from 'lucide-react';
+import { AppWindow, X, Plus, TriangleAlert, Volume2, VolumeX, type LucideIcon } from 'lucide-react';
 import { useEffect, useRef, type ReactElement, type RefObject } from 'react';
 import { useTabsStore } from '../store/tab-store';
 import { tabLabel } from '../lib/chrome-labels';
@@ -19,8 +19,7 @@ export function TabDrawer({ open, onSelect, onOutsideClose, toggleRef }: TabDraw
   const activeId = useTabsStore((s) => s.activeId);
   const drawerRef = useRef<HTMLDivElement | null>(null);
 
-  // M13: close on outside-click. Effect must run unconditionally — placing it
-  // after the `if (!open) return null` early-return would violate Rules of Hooks.
+  // M13: close on outside-click, plus keyboard Esc/Enter dismissal for Ctrl+Tab cycling.
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent): void => {
@@ -30,14 +29,41 @@ export function TabDrawer({ open, onSelect, onOutsideClose, toggleRef }: TabDraw
       if (toggleRef.current?.contains(target)) return;
       onOutsideClose();
     };
+    const onKey = (e: KeyboardEvent): void => {
+      const target = e.target as HTMLElement | null;
+      const inOtherInput =
+        target !== null &&
+        !drawerRef.current?.contains(target) &&
+        target.closest('input, textarea, select') !== null;
+      if (e.key === 'Escape') {
+        if (inOtherInput) return;
+        e.preventDefault();
+        onOutsideClose();
+      } else if (e.key === 'Enter') {
+        // Only dismiss on bare Enter (e.g. confirming a Ctrl+Tab cycle) when
+        // focus is not on an interactive button or input control.
+        if (target?.closest('button, input, textarea, select, a, [role="button"]')) return;
+        e.preventDefault();
+        onOutsideClose();
+      }
+    };
     document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
   }, [open, onOutsideClose, toggleRef]);
 
   if (!open) return null;
 
   const createTab = async (): Promise<void> => {
     await window.sidebrowser.createTab();
+    onSelect();
+  };
+
+  const createWindow = async (): Promise<void> => {
+    await window.sidebrowser.newWindow();
     onSelect();
   };
 
@@ -63,12 +89,22 @@ export function TabDrawer({ open, onSelect, onOutsideClose, toggleRef }: TabDraw
       data-testid="tab-drawer"
       className="flex max-h-[60vh] flex-col overflow-y-auto border-b border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-elevated)]"
     >
-      <DrawerButton
-        icon={Plus}
-        label="New tab"
-        testId="tab-drawer-new"
-        onClick={createTab}
-      />
+      <div className="flex border-b border-[var(--border-subtle)]">
+        <DrawerButton
+          icon={Plus}
+          label="New tab"
+          testId="tab-drawer-new"
+          onClick={createTab}
+          className="flex-1 border-b-0"
+        />
+        <DrawerButton
+          icon={AppWindow}
+          label="New window"
+          testId="tab-drawer-new-window"
+          onClick={createWindow}
+          className="shrink-0 border-b-0 border-l border-[var(--border-subtle)]"
+        />
+      </div>
       {order.map((id) => {
         const tab = tabs[id];
         if (!tab) return null;
@@ -133,18 +169,20 @@ function DrawerButton({
   label,
   testId,
   onClick,
+  className = '',
 }: {
   icon: LucideIcon;
   label: string;
   testId: string;
   onClick: () => void;
+  className?: string;
 }): ReactElement {
   return (
     <button
       type="button"
       data-testid={testId}
       onClick={onClick}
-      className="flex w-full items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2 text-left text-sm font-medium text-[var(--accent-text)] hover:bg-[var(--accent-tint)]"
+      className={`flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2 text-left text-sm font-medium text-[var(--accent-text)] hover:bg-[var(--accent-tint)] ${className}`}
     >
       <Icon size={14} />
       <span>{label}</span>

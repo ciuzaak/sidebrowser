@@ -45,6 +45,7 @@ describe('IpcChannels', () => {
   it('defines M17 chrome channels', () => {
     expect(IpcChannels.windowMinimize).toBe('window:minimize');
     expect(IpcChannels.windowClose).toBe('window:close');
+    expect(IpcChannels.windowNew).toBe('window:new');
     expect(IpcChannels.tabStop).toBe('tab:stop');
     expect(IpcChannels.viewSetTopInset).toBe('view:set-top-inset');
     expect(IpcChannels.viewCaptureActive).toBe('view:capture-active');
